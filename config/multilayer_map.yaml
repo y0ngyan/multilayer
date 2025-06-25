@@ -7,22 +7,22 @@ OccMap:
   # map_z: 15 # (unit: m)
   # voxel_depth: 1
   # block_depth: 3
-  resolution: 0.03 # (unit: m)
-  map_x: 40 # (unit: m)
-  map_y: 40 # (unit: m)
-  map_z: 15 # (unit: m)
-  voxel_depth: 2
-  block_depth: 4
-  near_distance_threshold: 8
-  far_distance_threshold: 10
-  # resolution: 0.2 # (unit: m)
-  # map_x: 80 # (unit: m)
-  # map_y: 80 # (unit: m)
-  # map_z: 40 # (unit: m)
+  # resolution: 0.05 # (unit: m)
+  # map_x: 40 # (unit: m)
+  # map_y: 40 # (unit: m)
+  # map_z: 15 # (unit: m)
   # voxel_depth: 1
   # block_depth: 2
-  # near_distance_threshold: 20
-  # far_distance_threshold: 30
+  # near_distance_threshold: 8
+  # far_distance_threshold: 10
+  resolution: 0.1 # (unit: m)
+  map_x: 80 # (unit: m)
+  map_y: 80 # (unit: m)
+  map_z: 40 # (unit: m)
+  voxel_depth: 2
+  block_depth: 3
+  near_distance_threshold: 30
+  far_distance_threshold: 35
 
   min_valid_ratio_sub: 0.3
   min_valid_ratio_voxel: 0.15
@@ -109,8 +109,8 @@ DepthCamera:
   cy: 240.0
 
   k_depth_scaling_factor: 1000
-  depth_maxdist: 10.0
-  depth_mindist: 0.05
+  depth_maxdist: 40.0
+  depth_mindist: 0.1
   depth_filter_margin: 10
   skip_pixel: 4
 

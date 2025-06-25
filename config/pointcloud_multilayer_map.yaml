@@ -10,11 +10,16 @@ OccMap:
   near_distance_threshold: 35.0
   far_distance_threshold: 38.0
 
-  min_valid_ratio_sub: 0.2
-  min_valid_ratio_voxel: 0.2
+  min_valid_ratio_sub: 0.3
+  min_valid_ratio_voxel: 0.15
   min_valid_ratio_block: 0.1
 
   min_valid_ratio_ratio: 0.1
+
+  valid_ratio_base: 1.0       # 基础比例 (理想情况下的valid_ratio)
+  valid_ratio_min: 0.1       # 最小比例 (最差情况下的valid_ratio)
+  distance_decay_rate: 0.15   # 距离衰减系数 k_d
+  consistency_factor: 5.0  # 一致性因子 k_c
 
   depth_threshold_subvoxel: 0.0    # 判断是否是否相较阈值
   depth_threshold_voxel: 0.0       

@@ -160,6 +160,8 @@ void SOGMMap::init(std::string filename)
 
     flag_traverse_ = std::vector<char>(total_blocks, 0);
     flag_rayend_ = std::vector<char>(total_blocks, 0);
+
+    integral_images_ready_ = false;
     
     // 设置多线程投影的线程数
     num_projection_threads_ = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
@@ -1631,7 +1633,6 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
                                     case VoxelProjectionStatus::FREE:
-                                    
                                     default:
                                         updateOccupancyValue(voxel->occupancy_value_, voxel->is_free_, prob_miss_log_);
                                         break;
@@ -1655,12 +1656,14 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                     case VoxelProjectionStatus::OCCLUDED:
                                     case VoxelProjectionStatus::BEHIND_CAMERA:
                                     case VoxelProjectionStatus::OUT_OF_IMAGE:
-                                    case VoxelProjectionStatus::NO_VALID_DATA:
+                                    
                                     case VoxelProjectionStatus::LESS_VALID_DATA:
                                     case VoxelProjectionStatus::NO_DATA:
+                                    case VoxelProjectionStatus::NO_VALID_DATA:
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
                                     case VoxelProjectionStatus::FREE:
+                                    
                                     
                                     default:
                                         new_value = value + prob_miss_log_;
@@ -1838,8 +1841,8 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                     case VoxelProjectionStatus::OUT_OF_IMAGE:
                                     case VoxelProjectionStatus::OCCLUDED:                                
                                     case VoxelProjectionStatus::LESS_VALID_DATA:
-                                    case VoxelProjectionStatus::NO_DATA:
-                                    case VoxelProjectionStatus::NO_VALID_DATA:
+                                    case VoxelProjectionStatus::NO_DATA:    
+                                    case VoxelProjectionStatus::NO_VALID_DATA:                                
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
                                     case VoxelProjectionStatus::FREE:
@@ -1875,7 +1878,6 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
                                     case VoxelProjectionStatus::FREE:
-                                    
                                         {
                                             float new_value = value + prob_miss_log_;
                                             value = std::min(std::max(new_value, clamp_min_log_), clamp_max_log_);
