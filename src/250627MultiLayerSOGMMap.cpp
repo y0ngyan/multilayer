@@ -67,8 +67,6 @@ void SOGMMap::init(std::string filename)
 
     valid_ratio_base_ = (double)(OccMap_node["valid_ratio_base"]);
     valid_ratio_min_ = (double)(OccMap_node["valid_ratio_min"]);
-    angle_ratio_min_ = (double)(OccMap_node["angle_ratio_min"]);
-    angle_power_ = (double)(OccMap_node["angle_power"]);
     distance_decay_rate_ = (double)(OccMap_node["distance_decay_rate"]);
     consistency_factor_ = (double)(OccMap_node["consistency_factor"]);
     
@@ -162,11 +160,43 @@ void SOGMMap::init(std::string filename)
 
     flag_traverse_ = std::vector<char>(total_blocks, 0);
     flag_rayend_ = std::vector<char>(total_blocks, 0);
+
+    integral_images_ready_ = false;
     
     // 设置多线程投影的线程数
     num_projection_threads_ = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     num_projection_threads_ = std::min(num_projection_threads_, 16);
     std::cout << "[SOGMMap INIT] Using " << num_projection_threads_ << " threads for voxel projection" << std::endl;
+    
+    // 读取深度分箱配置
+    cv::FileNode depth_binning_node = fs["depth_binning"];
+    if (!depth_binning_node.empty()) {
+        int depth_binning_enabled = (int)(depth_binning_node["enabled"]);
+        depth_binning_enabled_ = depth_binning_enabled == 0 ? false : true;
+        num_depth_bins_ = (int)(depth_binning_node["num_bins"]);
+        depth_binning_strategy_ = (std::string)(depth_binning_node["strategy"]);
+        binning_min_depth_ = (double)(depth_binning_node["min_depth"]);
+        binning_max_depth_ = (double)(depth_binning_node["max_depth"]);
+        
+        // 读取比例阈值配置
+        if (!depth_binning_node["occlusion_ratio_threshold"].empty()) {
+            occlusion_ratio_threshold_ = (double)(depth_binning_node["occlusion_ratio_threshold"]);
+        }
+        if (!depth_binning_node["free_ratio_threshold"].empty()) {
+            free_ratio_threshold_ = (double)(depth_binning_node["free_ratio_threshold"]);
+        }
+        if (!depth_binning_node["log_base"].empty()) {
+            log_depth_base_ = (double)(depth_binning_node["log_base"]);
+        }
+        
+        if (depth_binning_enabled_) {
+            initializeBinBoundaries();
+            std::cout << "[SOGMMap] 深度分箱积分图v3.0已启用: " << num_depth_bins_ 
+                      << " bins, 策略: " << depth_binning_strategy_ << std::endl;
+            std::cout << "[SOGMMap] 遮挡比例阈值: " << occlusion_ratio_threshold_ 
+                      << ", 自由比例阈值: " << free_ratio_threshold_ << std::endl;
+        }
+    }
 
     // 读取占据概率参数
     cv::FileNode Prob_node = fs["Probability"];
@@ -246,15 +276,24 @@ void SOGMMap::update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointClo
         }
     }
 
+    // 预计算积分图像
+    precomputeDepthIntegralImage(depth_image);
+
+    // 预计算对数分箱积分图 - 新版本
+    if (depth_binning_enabled_) {
+        precomputeLogBinnedIntegralImages(depth_image);
+    }
+
+
     slideMap(camera_pos);
-    // ros::Time t1 = ros::Time::now();
+    ros::Time t1 = ros::Time::now();
     raycastProcess(ptws_hit_ptr, ptws_miss_ptr, camera_pos);
-    // ros::Time t2 = ros::Time::now();
-    // std::cout << "raycast time: " << (t2 - t1).toSec() * 1000 << " ms" << std::endl;
-    // t1 = ros::Time::now();
+    ros::Time t2 = ros::Time::now();
+    std::cout << "raycast time: " << (t2 - t1).toSec() * 1000 << " ms" << std::endl;
+    t1 = ros::Time::now();
     voxelPolarProjectionProcessWithRaycast(depth_image, R_C_2_W, T_C_2_W);
-    // t2 = ros::Time::now();
-    // std::cout << "projection time: " << (t2 - t1).toSec() * 1000 << " ms" << std::endl;
+    t2 = ros::Time::now();
+    std::cout << "projection time: " << (t2 - t1).toSec() * 1000 << " ms" << std::endl;
 }
 
 // slide map
@@ -881,9 +920,6 @@ VoxelProjectionStatus SOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
     double radius = half_res * sqrt(3.0);
     double min_azimuth, max_azimuth, min_elevation, max_elevation;
     computeAngularBounds(center_camera, distance, radius, min_azimuth, max_azimuth, min_elevation, max_elevation);
-
-    valid_ratio = valid_ratio * getAdaptiveValidRatio(distance, layer_type);
-    // valid_ratio = valid_ratio * getAdaptiveValidRatio(distance, center_camera);
     
     int min_u, min_v, max_u, max_v;
     polarToPixel(min_azimuth, min_elevation, min_u, min_v);
@@ -905,162 +941,54 @@ VoxelProjectionStatus SOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
     min_v = std::max(0, std::min(min_v, depth_height_ - 1));
     max_v = std::max(0, std::min(max_v, depth_height_ - 1));
 
-    // === 步骤 3: 获取传感器深度区间 ===
-    double sensor_z_min, sensor_z_max;
-    int valid_pixels = 0;
-    int total_pixels = 0;
-
-    getDepthInterval(depth_image, min_u, max_u, min_v, max_v, voxel_z_min, voxel_z_max, 
-                         sensor_z_min, sensor_z_max, valid_pixels, total_pixels, voxel_center.z());
-    // DepthPatchStats stats = getDepthInterval(depth_image, min_u, max_u, min_v, max_v, voxel_z_min, voxel_z_max);
-    // double center_depth = center_camera.z(); // 使用体素中心深度进行归一化
-    // double normalized_std_dev = (center_depth > 1e-3) ? (stats.std_dev / center_depth) : stats.std_dev;
-    // double adaptive_ratio = getAdaptiveValidRatio(distance, normalized_std_dev);
-    // valid_ratio = valid_ratio * adaptive_ratio;
-    // std::cout << "Adaptive valid ratio: " << valid_ratio << std::endl;
-
-    double ratio = static_cast<double>(valid_pixels) / total_pixels;
-
-    // === 步骤 4: 同时判断状态 ===
-    if (total_pixels == 0) {
-        return VoxelProjectionStatus::NO_DATA;
+    // === 步骤 3: 使用新的基于比例的查询接口 ===
+    cv::Rect roi(min_u, min_v, max_u - min_u + 1, max_v - min_v + 1);
+    DepthRegionQuery depth_query;
+    
+    if (depth_binning_enabled_ && log_binned_images_ready_) {
+        // 使用O(1)的快速查询方法
+        depth_query = queryVoxelDepthRegions(roi, voxel_z_min, voxel_z_max);
+    } else {
+        // 回退到传统方法
+        depth_query = queryVoxelDepthRegionsFallback(depth_image, min_u, max_u, min_v, max_v, voxel_z_min, voxel_z_max);
     }
     
-    // 判断是否被遮挡：体素完全在传感器测量值之后
-    if (voxel_z_min > sensor_z_max + depth_threshold) {
+    if (depth_query.total_pixels == 0) {
+        return VoxelProjectionStatus::NO_DATA;
+    }
+
+    // === 步骤 4: 基于比例进行状态判断 ===
+    
+    double before_ratio = depth_query.getBeforeRatio();
+    double in_voxel_ratio = depth_query.getInVoxelRatio();
+    double after_ratio = depth_query.getAfterRatio();
+    
+    // 判断是否被遮挡：体素前方像素占95%以上
+    if (before_ratio >= occlusion_ratio_threshold_) {
         return VoxelProjectionStatus::OCCLUDED;
     }
 
-    // 判断是否为空闲：体素完全在传感器测量值之前
-    if (voxel_z_max < sensor_z_min - depth_threshold) {
+    // 判断是否为自由：体素后方像素占95%以上
+    if (after_ratio >= free_ratio_threshold_) {
         return VoxelProjectionStatus::FREE;
     }
 
-    // // 判断是否被遮挡：体素完全在传感器测量值之后
-    // if (voxel_z_min > stats.max_depth + depth_threshold) {
-    //     return VoxelProjectionStatus::OCCLUDED;
-    // }
-
-    // // 判断是否为空闲：体素完全在传感器测量值之前
-    // if (voxel_z_max < stats.min_depth - depth_threshold) {
-    //     return VoxelProjectionStatus::FREE;
-    // }
-
-    if (valid_pixels == 0) {
+    // 如果体素范围内没有足够的有效像素
+    if (depth_query.pixels_in_voxel == 0) {
         return VoxelProjectionStatus::NO_VALID_DATA;
     }
-
-    if (ratio < valid_ratio) {
+    
+    // === 步骤 5: 计算自适应有效比率并判断数据充足性 ===
+    double adaptive_ratio = getAdaptiveValidRatio(distance, 0.0); // 不需要std_dev了
+    double final_valid_ratio = valid_ratio * adaptive_ratio;
+    
+    if (in_voxel_ratio < final_valid_ratio) {
         return VoxelProjectionStatus::LESS_VALID_DATA;
     }
-    
 
-    // if (stats.valid_pixel_ratio < valid_ratio) {
-    //     return VoxelProjectionStatus::LESS_VALID_DATA;
-    // }
-
-    // 判断是否匹配：体素深度区间与传感器深度区间有重叠
-    if (std::max(voxel_z_min, sensor_z_min) <= std::min(voxel_z_max, sensor_z_max) + depth_threshold) {
-        return VoxelProjectionStatus::MATCHED;
-    }
-    // if (std::max(voxel_z_min, stats.min_depth) <= std::min(voxel_z_max, stats.max_depth) + depth_threshold) {
-    //     return VoxelProjectionStatus::MATCHED;
-    // }
-
-    // 否则就是不匹配
-    return VoxelProjectionStatus::NOT_MATCHED;
+    // 如果体素范围内有足够的像素，认为是匹配的
+    return VoxelProjectionStatus::MATCHED;
 }
-
-// VoxelProjectionStatus SOGMMap::projectVoxelOnce(const cv::Mat &depth_image, 
-//                                                const Eigen::Matrix3d &R_W_2_C,
-//                                                const Eigen::Vector3d &T_W_2_C, 
-//                                                const Eigen::Vector3d &voxel_center,
-//                                                const LayerType layer_type,
-//                                                double resolution,
-//                                                double valid_ratio,
-//                                                double depth_threshold) {
-//     // === 步骤 1: 计算体素在相机坐标系下的深度区间 ===
-//     Eigen::Vector3d center_camera = R_W_2_C * voxel_center + T_W_2_C;
-
-//     // 如果体素中心在相机后方，直接返回
-//     if (center_camera.z() <= 0) {
-//         return VoxelProjectionStatus::BEHIND_CAMERA;
-//     }
-
-//     // 使用解析法计算深度区间
-//     double half_res = resolution / 2.0;
-//     const Eigen::RowVector3d& Rz_row = R_W_2_C.row(2);
-//     double extent = half_res * (Rz_row.lpNorm<1>());
-//     double voxel_z_min = center_camera.z() - extent;
-//     double voxel_z_max = center_camera.z() + extent;
-    
-//     // === 步骤 2: 计算投影范围并检查是否在图像内 ===
-//     double distance = center_camera.norm();
-//     double radius = half_res * sqrt(3.0);
-//     double min_azimuth, max_azimuth, min_elevation, max_elevation;
-//     computeAngularBounds(center_camera, distance, radius, min_azimuth, max_azimuth, min_elevation, max_elevation);
-    
-//     int min_u, min_v, max_u, max_v;
-//     polarToPixel(min_azimuth, min_elevation, min_u, min_v);
-//     polarToPixel(max_azimuth, max_elevation, max_u, max_v);
-    
-//     if (min_u >= max_u || min_v >= max_v) {
-//         return VoxelProjectionStatus::OUT_OF_IMAGE;
-//     }
-
-//     if (layer_type == LayerType::SUBVOXEL && 
-//         (min_u < 0 || max_u >= depth_width_ || 
-//          min_v < 0 || max_v >= depth_height_)) {
-//         return VoxelProjectionStatus::OUT_OF_IMAGE;
-//     }
-
-//     // 限制像素坐标在深度图尺寸内
-//     min_u = std::max(0, std::min(min_u, depth_width_ - 1));
-//     max_u = std::max(0, std::min(max_u, depth_width_ - 1));
-//     min_v = std::max(0, std::min(min_v, depth_height_ - 1));
-//     max_v = std::max(0, std::min(max_v, depth_height_ - 1));
-
-//     // === 步骤 3: 获取传感器深度区间和统计信息 ===
-//     DepthPatchStats stats = getDepthInterval(depth_image, min_u, max_u, min_v, max_v, voxel_z_min, voxel_z_max);
-    
-//     if (!stats.has_valid_data || stats.total_pixels == 0) {
-//         return VoxelProjectionStatus::NO_DATA;
-//     }
-    
-//     // === 步骤 4: 计算自适应有效比率 ===
-//     double center_depth = center_camera.z(); // 使用体素中心深度进行归一化
-//     double normalized_std_dev = (center_depth > 1e-3) ? (stats.std_dev / center_depth) : stats.std_dev;
-//     double adaptive_ratio = getAdaptiveValidRatio(distance, normalized_std_dev);
-//     double final_valid_ratio = valid_ratio * adaptive_ratio;
-
-//     // === 步骤 5: 判断投影状态 ===
-    
-//     // 判断是否被遮挡：体素完全在传感器测量值之后
-//     if (voxel_z_min > stats.max_depth + depth_threshold) {
-//         return VoxelProjectionStatus::OCCLUDED;
-//     }
-
-//     // 判断是否为空闲：体素完全在传感器测量值之前
-//     if (voxel_z_max < stats.min_depth - depth_threshold) {
-//         return VoxelProjectionStatus::FREE;
-//     }
-
-//     if (stats.valid_pixels == 0) {
-//         return VoxelProjectionStatus::NO_VALID_DATA;
-//     }
-
-//     if (stats.valid_pixel_ratio < final_valid_ratio) {
-//         return VoxelProjectionStatus::LESS_VALID_DATA;
-//     }
-
-//     // 判断是否匹配：体素深度区间与传感器深度区间有重叠
-//     if (std::max(voxel_z_min, stats.min_depth) <= std::min(voxel_z_max, stats.max_depth) + depth_threshold) {
-//         return VoxelProjectionStatus::MATCHED;
-//     }
-
-//     // 否则就是不匹配
-//     return VoxelProjectionStatus::NOT_MATCHED;
-// }
 
 // 修改：更新占据值的辅助函数，使其既可以增加也可以减少
 void SOGMMap::updateOccupancyValue(float &value, bool &is_free, float update) {
@@ -1738,12 +1666,14 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                 Voxel* voxel = block->voxels_[result.index];
                                 switch (result.status) {
                                     case VoxelProjectionStatus::MATCHED:
+                                        updateOccupancyValue(voxel->occupancy_value_, voxel->is_free_, prob_hit_log_);
+                                        break;
                                     case VoxelProjectionStatus::OCCLUDED:
                                     case VoxelProjectionStatus::BEHIND_CAMERA:
                                     case VoxelProjectionStatus::OUT_OF_IMAGE:
                                     case VoxelProjectionStatus::LESS_VALID_DATA:
-                                    case VoxelProjectionStatus::NO_VALID_DATA:
                                     case VoxelProjectionStatus::NO_DATA:
+                                    case VoxelProjectionStatus::NO_VALID_DATA:
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
                                     case VoxelProjectionStatus::FREE:
@@ -1773,10 +1703,12 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                     
                                     case VoxelProjectionStatus::LESS_VALID_DATA:
                                     case VoxelProjectionStatus::NO_DATA:
+                                    case VoxelProjectionStatus::NO_VALID_DATA:
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
                                     case VoxelProjectionStatus::FREE:
-                                    case VoxelProjectionStatus::NO_VALID_DATA:
+                                    
+                                    
                                     default:
                                         new_value = value + prob_miss_log_;
                                         value = std::min(std::max(new_value, clamp_min_log_), clamp_max_log_);
@@ -1907,7 +1839,8 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                             if (voxel_status == VoxelProjectionStatus::MATCHED || 
                                 voxel_status == VoxelProjectionStatus::LESS_VALID_DATA ||
                                 voxel_status == VoxelProjectionStatus::OUT_OF_IMAGE ||
-                                    voxel_status == VoxelProjectionStatus::FREE) {
+                                voxel_status == VoxelProjectionStatus::FREE ||
+                                voxel_status == VoxelProjectionStatus::NOT_MATCHED) {
                                 for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
                                     Eigen::Vector3i subvoxel_grid_idx = localLinearToSubVoxelIdx(subvox_idx, voxel_grid_idx);
                                     Eigen::Vector3d subvoxel_center;
@@ -1920,24 +1853,12 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                     subvoxel_results.push_back({vox_idx, subvox_idx, status});
                                 }
                             }
-                            else if (voxel_status == VoxelProjectionStatus::NOT_MATCHED ){
-                                for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
-                                    Eigen::Vector3i subvoxel_grid_idx = localLinearToSubVoxelIdx(subvox_idx, voxel_grid_idx);
-                                    Eigen::Vector3d subvoxel_center;
-                                    subVoxelIdxToWorld(subvoxel_grid_idx, subvoxel_center);
-                                    subvoxel_results.push_back({vox_idx, subvox_idx, VoxelProjectionStatus::NOT_MATCHED});
-                                }
-                            }
-                            // for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
-                            //     Eigen::Vector3i subvoxel_grid_idx = localLinearToSubVoxelIdx(subvox_idx, voxel_grid_idx);
-                            //     Eigen::Vector3d subvoxel_center;
-                            //     subVoxelIdxToWorld(subvoxel_grid_idx, subvoxel_center);
-                                
-                            //     VoxelProjectionStatus status = projectVoxelOnce(depth_image, R_W_2_C, T_W_2_C, 
-                            //                                                 subvoxel_center, LayerType::SUBVOXEL, sub_voxel_res_, 
-                            //                                                 MIN_VALID_RATIO_SUB_, depth_threshold_subvoxel_);
-                                
-                            //     subvoxel_results.push_back({vox_idx, subvox_idx, status});
+                            // else if(){
+                            //     for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
+                            //         Eigen::Vector3i subvoxel_grid_idx = localLinearToSubVoxelIdx(subvox_idx, voxel_grid_idx);
+                            //         Eigen::Vector3d subvoxel_center;
+                            //         subvoxel_results.push_back({vox_idx, subvox_idx, voxel_status});
+                            //     }
                             // }
                         }
                     }
@@ -1964,11 +1885,12 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                     case VoxelProjectionStatus::OUT_OF_IMAGE:
                                     case VoxelProjectionStatus::OCCLUDED:                                
                                     case VoxelProjectionStatus::LESS_VALID_DATA:
-                                    case VoxelProjectionStatus::NO_VALID_DATA:
-                                    case VoxelProjectionStatus::NO_DATA:
+                                    case VoxelProjectionStatus::NO_DATA:    
+                                    case VoxelProjectionStatus::NO_VALID_DATA:                                
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
                                     case VoxelProjectionStatus::FREE:
+                                    
                                         updateOccupancyValue(voxel->occupancy_value_, voxel->is_free_, prob_miss_log_);
                                         break;
                                     case VoxelProjectionStatus::MATCHED:
@@ -1995,11 +1917,11 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                     case VoxelProjectionStatus::OUT_OF_IMAGE:
                                     case VoxelProjectionStatus::OCCLUDED:
                                     case VoxelProjectionStatus::LESS_VALID_DATA:
-                                    case VoxelProjectionStatus::NO_VALID_DATA:
                                     case VoxelProjectionStatus::NO_DATA:
+                                    case VoxelProjectionStatus::NO_VALID_DATA:
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
-                                    case VoxelProjectionStatus::FREE:                                    
+                                    case VoxelProjectionStatus::FREE:
                                         {
                                             float new_value = value + prob_miss_log_;
                                             value = std::min(std::max(new_value, clamp_min_log_), clamp_max_log_);
@@ -2112,36 +2034,188 @@ void SOGMMap::computeAngularBounds(const Eigen::Vector3d& center_camera, double 
     while (max_azimuth > M_PI) max_azimuth -= 2 * M_PI;
 }
 
+DepthPatchStats SOGMMap::getDepthPatchStatsFromIntegral(const cv::Mat &depth_image,
+    int min_u, int max_u, int min_v, int max_v, 
+    double voxel_z_min, double voxel_z_max) {
+    
+    DepthPatchStats stats = {};
+    
+    // 确保坐标在图像范围内
+    min_u = std::max(0, min_u);
+    max_u = std::min(max_u, depth_width_ - 1);
+    min_v = std::max(0, min_v);
+    max_v = std::min(max_v, depth_height_ - 1);
+    
+    stats.total_pixels = (max_u - min_u + 1) * (max_v - min_v + 1);
+    
+    // 如果启用了深度分箱积分图，优先使用它来计算比例
+    if (depth_binning_enabled_ && log_binned_images_ready_) {
+        cv::Rect roi(min_u, min_v, max_u - min_u + 1, max_v - min_v + 1);
+        DepthRegionQuery query = queryVoxelDepthRegions(roi, voxel_z_min, voxel_z_max);
+        
+        // 使用分箱积分图的比例结果
+        stats.valid_pixels = query.pixels_in_voxel;
+        stats.pixels_before_ratio = query.getBeforeRatio();
+        stats.pixels_after_ratio = query.getAfterRatio();
+        stats.pixels_in_voxel_ratio = query.getInVoxelRatio();
+        stats.has_valid_data = (query.pixels_in_voxel > 0);
+    } else {
+        // 回退到采样方法计算比例
+        int pixels_before = 0, pixels_after = 0, pixels_in_voxel = 0;
+        
+        // 使用采样计算比例
+        int patch_width = max_u - min_u + 1;
+        int patch_height = max_v - min_v + 1;
+        int step_u = std::max(1, patch_width / 8);
+        int step_v = std::max(1, patch_height / 8);
+        
+        for (int v = min_v; v <= max_v; v += step_v) {
+            if (v < 0 || v >= depth_height_) continue;
+            
+            const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
+            
+            for (int u = min_u; u <= max_u; u += step_u) {
+                if (u < 0 || u >= depth_width_) continue;
+                
+                double pixel_depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
+                
+                if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
+                    if (pixel_depth < voxel_z_min) {
+                        pixels_before++;
+                    } else if (pixel_depth > voxel_z_max) {
+                        pixels_after++;
+                    } else {
+                        pixels_in_voxel++;
+                    }
+                }
+            }
+        }
+        
+        int total_sampled = pixels_before + pixels_in_voxel + pixels_after;
+        stats.pixels_before_ratio = total_sampled > 0 ? static_cast<double>(pixels_before) / total_sampled : 0.0;
+        stats.pixels_after_ratio = total_sampled > 0 ? static_cast<double>(pixels_after) / total_sampled : 0.0;
+        stats.pixels_in_voxel_ratio = total_sampled > 0 ? static_cast<double>(pixels_in_voxel) / total_sampled : 0.0;
+        stats.valid_pixels = pixels_in_voxel;
+        stats.has_valid_data = (pixels_in_voxel > 0);
+    }
+    
+    // 使用原有的积分图计算均值和标准差
+    if (integral_images_ready_) {
+        double sum = depth_integral_.at<double>(max_v+1, max_u+1) 
+                   - depth_integral_.at<double>(max_v+1, min_u)
+                   - depth_integral_.at<double>(min_v, max_u+1)
+                   + depth_integral_.at<double>(min_v, min_u);
+                   
+        double squared_sum = depth_squared_integral_.at<double>(max_v+1, max_u+1)
+                           - depth_squared_integral_.at<double>(max_v+1, min_u)
+                           - depth_squared_integral_.at<double>(min_v, max_u+1)
+                           + depth_squared_integral_.at<double>(min_v, min_u);
+                           
+        int valid_count = depth_valid_count_.at<int>(max_v+1, max_u+1)
+                        - depth_valid_count_.at<int>(max_v+1, min_u)
+                        - depth_valid_count_.at<int>(min_v, max_u+1)
+                        + depth_valid_count_.at<int>(min_v, min_u);
+        
+        if (valid_count > 0) {
+            stats.mean_depth = sum / valid_count;
+            double variance = (squared_sum / valid_count) - (stats.mean_depth * stats.mean_depth);
+            stats.std_dev = std::sqrt(std::max(0.0, variance));
+        } else {
+            // 如果没有有效像素，使用查询范围的中点作为估算
+            stats.mean_depth = (voxel_z_min + voxel_z_max) / 2.0;
+            stats.std_dev = (voxel_z_max - voxel_z_min) / 6.0;
+        }
+    } else {
+        // 如果积分图不可用，使用查询范围作为估算
+        stats.mean_depth = (voxel_z_min + voxel_z_max) / 2.0;
+        stats.std_dev = (voxel_z_max - voxel_z_min) / 6.0;
+    }
+    
+    return stats;
+}
+
+
 DepthPatchStats SOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
                                          int min_u, int max_u, int min_v, int max_v,
                                          double voxel_z_min, double voxel_z_max) {
+    
     DepthPatchStats stats = {};
     
-    // 步骤 1: 执行高效的自适应采样
+    // 优先使用基于比例的新查询方法
+    if (depth_binning_enabled_ && log_binned_images_ready_) {
+        cv::Rect roi(min_u, min_v, max_u - min_u + 1, max_v - min_v + 1);
+        DepthRegionQuery query = queryVoxelDepthRegions(roi, voxel_z_min, voxel_z_max);
+        
+        // 使用分箱积分图的结果
+        stats.has_valid_data = (query.pixels_in_voxel > 0);
+        stats.total_pixels = query.total_pixels;
+        stats.valid_pixels = query.pixels_in_voxel;
+        stats.pixels_before_ratio = query.getBeforeRatio();
+        stats.pixels_after_ratio = query.getAfterRatio();
+        stats.pixels_in_voxel_ratio = query.getInVoxelRatio();
+        
+        // 如果积分图可用，使用它来计算精确的均值和标准差
+        if (integral_images_ready_) {
+            double sum = depth_integral_.at<double>(max_v+1, max_u+1) 
+                       - depth_integral_.at<double>(max_v+1, min_u)
+                       - depth_integral_.at<double>(min_v, max_u+1)
+                       + depth_integral_.at<double>(min_v, min_u);
+                       
+            double squared_sum = depth_squared_integral_.at<double>(max_v+1, max_u+1)
+                               - depth_squared_integral_.at<double>(max_v+1, min_u)
+                               - depth_squared_integral_.at<double>(min_v, max_u+1)
+                               + depth_squared_integral_.at<double>(min_v, min_u);
+                               
+            int valid_count = depth_valid_count_.at<int>(max_v+1, max_u+1)
+                            - depth_valid_count_.at<int>(max_v+1, min_u)
+                            - depth_valid_count_.at<int>(min_v, max_u+1)
+                            + depth_valid_count_.at<int>(min_v, min_u);
+            
+            if (valid_count > 0) {
+                stats.mean_depth = sum / valid_count;
+                double variance = (squared_sum / valid_count) - (stats.mean_depth * stats.mean_depth);
+                stats.std_dev = std::sqrt(std::max(0.0, variance));
+            } else {
+                stats.mean_depth = (voxel_z_min + voxel_z_max) / 2.0;
+                stats.std_dev = (voxel_z_max - voxel_z_min) / 6.0;
+            }
+        } else {
+            // 使用查询范围作为估算值
+            stats.mean_depth = (voxel_z_min + voxel_z_max) / 2.0;
+            stats.std_dev = (voxel_z_max - voxel_z_min) / 6.0;
+        }
+        
+        return stats;
+    }
+    
+    // 如果积分图像已准备好，使用积分图像版本
+    if (integral_images_ready_) {
+        return getDepthPatchStatsFromIntegral(depth_image, min_u, max_u, min_v, max_v, voxel_z_min, voxel_z_max);
+    }
+
+    // 最后回退到采样方法
     int patch_width = max_u - min_u + 1;
     int patch_height = max_v - min_v + 1;
     int total_pixels_in_patch = patch_width * patch_height;
-
-    std::vector<double> valid_depths;
-    std::vector<double> all_depths;
+    stats.total_pixels = total_pixels_in_patch;
     
     // 根据总体素数量自适应选择采样比例
     double sampling_ratio;
     if (total_pixels_in_patch <= 50) {
-        sampling_ratio = 1.0; // 极小范围：全采样
+        sampling_ratio = 1.0;
     } else if (total_pixels_in_patch <= 100) {
-        sampling_ratio = 0.64;  // 小范围：高采样率
+        sampling_ratio = 0.64;
     } else if (total_pixels_in_patch <= 500) {
-        sampling_ratio = 0.32;  // 中等范围：中等采样率
+        sampling_ratio = 0.32;
     } else if (total_pixels_in_patch <= 1000) {
-        sampling_ratio = 0.24; // 大范围：低采样率
+        sampling_ratio = 0.24;
     } else {
-        sampling_ratio = 0.16; // 超大范围：很低采样率
+        sampling_ratio = 0.16;
     }
     
     // 计算采样步长
     int target_sample_count = static_cast<int>(total_pixels_in_patch * sampling_ratio);
-    target_sample_count = std::max(target_sample_count, 4);
+    target_sample_count = std::max(target_sample_count, 1);
     
     double target_samples_per_dim = sqrt(static_cast<double>(target_sample_count));
     int step_u = std::max(1, static_cast<int>(patch_width / target_samples_per_dim + 0.5));
@@ -2149,7 +2223,12 @@ DepthPatchStats SOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
     
     step_u = std::min(step_u, patch_width);
     step_v = std::min(step_v, patch_height);
-
+    
+    // 预分配内存，避免push_back的重复分配
+    std::vector<double> total_depths;
+    total_depths.reserve(target_sample_count);
+    
+    int pixels_before = 0, pixels_after = 0, pixels_in_voxel = 0;
     int row_offset = 0;
     
     for (int v = min_v; v <= max_v; v += step_v) {
@@ -2163,17 +2242,17 @@ DepthPatchStats SOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
             
             double pixel_depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
             
-            // 收集所有深度值用于统计
-            all_depths.push_back(pixel_depth);
-            stats.total_pixels++;
-            
             // 检查是否为有效深度
             if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
-                valid_depths.push_back(pixel_depth);
+                total_depths.push_back(pixel_depth);
                 
-                // 检查是否在体素深度范围内
-                if (pixel_depth > voxel_z_min && pixel_depth < voxel_z_max) {
-                    stats.valid_pixels++;
+                // 根据深度范围分类
+                if (pixel_depth < voxel_z_min) {
+                    pixels_before++;
+                } else if (pixel_depth > voxel_z_max) {
+                    pixels_after++;
+                } else {
+                    pixels_in_voxel++;
                 }
             }
         }
@@ -2181,31 +2260,30 @@ DepthPatchStats SOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
     }
 
     // 计算统计信息
-    if (valid_depths.empty()) {
+    if (total_depths.empty()) {
         stats.has_valid_data = false;
         return stats;
     }
     
     stats.has_valid_data = true;
+    stats.valid_pixels = pixels_in_voxel;
     
-    // 计算最小值和最大值
-    auto minmax_it = std::minmax_element(valid_depths.begin(), valid_depths.end());
-    stats.min_depth = *minmax_it.first;
-    stats.max_depth = *minmax_it.second;
+    // 计算比例
+    int total_sampled = pixels_before + pixels_in_voxel + pixels_after;
+    stats.pixels_before_ratio = total_sampled > 0 ? static_cast<double>(pixels_before) / total_sampled : 0.0;
+    stats.pixels_after_ratio = total_sampled > 0 ? static_cast<double>(pixels_after) / total_sampled : 0.0;
+    stats.pixels_in_voxel_ratio = total_sampled > 0 ? static_cast<double>(pixels_in_voxel) / total_sampled : 0.0;
     
     // 计算平均值
-    double sum = std::accumulate(valid_depths.begin(), valid_depths.end(), 0.0);
-    stats.mean_depth = sum / valid_depths.size();
+    double sum = std::accumulate(total_depths.begin(), total_depths.end(), 0.0);
+    stats.mean_depth = sum / total_depths.size();
     
     // 计算标准差
     double variance = 0.0;
-    for (const auto& depth : valid_depths) {
+    for (const auto& depth : total_depths) {
         variance += (depth - stats.mean_depth) * (depth - stats.mean_depth);
     }
-    stats.std_dev = std::sqrt(variance / valid_depths.size());
-    
-    // 计算有效像素比率
-    stats.valid_pixel_ratio = static_cast<double>(stats.valid_pixels) / stats.total_pixels;
+    stats.std_dev = std::sqrt(variance / total_depths.size());
     
     return stats;
 }
@@ -2756,4 +2834,400 @@ bool SOGMMap::createDirectoryIfNotExists(const std::string& path) {
     
     std::cout << "[SemanticKITTI] Successfully created directory: " << path << std::endl;
     return true;
+}
+
+void SOGMMap::precomputeDepthIntegralImage(const cv::Mat &depth_image) {
+    // 创建积分图像，尺寸为 (rows+1) x (cols+1)
+    depth_integral_.create(depth_image.rows+1, depth_image.cols+1, CV_64F);
+    depth_squared_integral_.create(depth_image.rows+1, depth_image.cols+1, CV_64F);
+    depth_valid_count_.create(depth_image.rows+1, depth_image.cols+1, CV_32S);
+    
+    // 初始化第一行和第一列为0
+    for(int x = 0; x <= depth_image.cols; ++x) {
+        depth_integral_.at<double>(0, x) = 0;
+        depth_squared_integral_.at<double>(0, x) = 0;
+        depth_valid_count_.at<int>(0, x) = 0;
+    }
+    for(int y = 1; y <= depth_image.rows; ++y) {
+        depth_integral_.at<double>(y, 0) = 0;
+        depth_squared_integral_.at<double>(y, 0) = 0;
+        depth_valid_count_.at<int>(y, 0) = 0;
+    }
+    
+    // 计算积分图像
+    for(int y = 0; y < depth_image.rows; ++y) {
+        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(y);
+        
+        for(int x = 0; x < depth_image.cols; ++x) {
+            double pixel_depth = static_cast<double>(row_ptr[x]) * inv_depth_scaling_factor_;
+            
+            // 上一行的累积值
+            double prev_sum = depth_integral_.at<double>(y, x+1);
+            double prev_sum_squared = depth_squared_integral_.at<double>(y, x+1);
+            int prev_count = depth_valid_count_.at<int>(y, x+1);
+            
+            // 左侧单元格的累积值
+            double left_sum = depth_integral_.at<double>(y+1, x);
+            double left_sum_squared = depth_squared_integral_.at<double>(y+1, x);
+            int left_count = depth_valid_count_.at<int>(y+1, x);
+            
+            // 左上角单元格的累积值(需要减去，因为在prev_sum和left_sum中被重复计算)
+            double diag_sum = depth_integral_.at<double>(y, x);
+            double diag_sum_squared = depth_squared_integral_.at<double>(y, x);
+            int diag_count = depth_valid_count_.at<int>(y, x);
+            
+            // 当前像素的值
+            double curr_sum = 0;
+            double curr_sum_squared = 0;
+            int curr_count = 0;
+            
+            // 检查是否为有效深度
+            if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
+                curr_sum = pixel_depth;
+                curr_sum_squared = pixel_depth * pixel_depth;
+                curr_count = 1;
+            }
+            
+            // 更新积分图像
+            depth_integral_.at<double>(y+1, x+1) = prev_sum + left_sum - diag_sum + curr_sum;
+            depth_squared_integral_.at<double>(y+1, x+1) = prev_sum_squared + left_sum_squared - diag_sum_squared + curr_sum_squared;
+            depth_valid_count_.at<int>(y+1, x+1) = prev_count + left_count - diag_count + curr_count;
+        }
+    }
+    
+    integral_images_ready_ = true;
+}
+
+void SOGMMap::initializeBinBoundaries() {
+    bin_boundaries_.clear();
+    bin_boundaries_.reserve(num_depth_bins_ + 1);
+    
+    if (depth_binning_strategy_ == "Logarithmic") {
+        // 对数分箱：近场密集，远场稀疏
+        double log_min = std::log(binning_min_depth_) / std::log(log_depth_base_);
+        double log_max = std::log(binning_max_depth_) / std::log(log_depth_base_);
+        double log_step = (log_max - log_min) / num_depth_bins_;
+        
+        for (int i = 0; i <= num_depth_bins_; ++i) {
+            double log_depth = log_min + i * log_step;
+            double depth = std::pow(log_depth_base_, log_depth);
+            bin_boundaries_.push_back(depth);
+        }
+    } else {
+        // 默认线性分箱
+        double step = (binning_max_depth_ - binning_min_depth_) / num_depth_bins_;
+        for (int i = 0; i <= num_depth_bins_; ++i) {
+            bin_boundaries_.push_back(binning_min_depth_ + i * step);
+        }
+    }
+    
+    // 确保边界值正确
+    bin_boundaries_[0] = binning_min_depth_;
+    bin_boundaries_[num_depth_bins_] = binning_max_depth_;
+    
+    std::cout << "[SOGMMap] 分箱边界初始化完成，分箱数量: " << num_depth_bins_ << std::endl;
+    std::cout << "[SOGMMap] 分箱策略: " << depth_binning_strategy_ << ", 底数: " << log_depth_base_ << std::endl;
+    std::cout << "[SOGMMap] 深度范围: [" << binning_min_depth_ << "m, " << binning_max_depth_ << "m]" << std::endl;
+    
+    // 打印每个分箱的范围
+    std::cout << "[SOGMMap] 分箱详细信息:" << std::endl;
+    for (int i = 0; i < num_depth_bins_; ++i) {
+        double bin_start = bin_boundaries_[i];
+        double bin_end = bin_boundaries_[i + 1];
+        double bin_width = bin_end - bin_start;
+        double bin_center = (bin_start + bin_end) / 2.0;
+        
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  Bin[" << std::setw(2) << i << "]: "
+                  << "[" << std::setw(6) << bin_start << "m, " 
+                  << std::setw(6) << bin_end << "m) "
+                  << "width=" << std::setw(6) << bin_width << "m "
+                  << "center=" << std::setw(6) << bin_center << "m";
+        
+        // 如果是对数分箱，显示相对于前一个分箱的放大倍数
+        if (depth_binning_strategy_ == "Logarithmic" && i > 0) {
+            double prev_width = bin_boundaries_[i] - bin_boundaries_[i - 1];
+            double scale_factor = bin_width / prev_width;
+            std::cout << " scale=" << std::setw(4) << std::setprecision(2) << scale_factor;
+        }
+        
+        std::cout << std::endl;
+    }
+    
+    // 打印一些统计信息
+    if (depth_binning_strategy_ == "Logarithmic") {
+        double first_bin_width = bin_boundaries_[1] - bin_boundaries_[0];
+        double last_bin_width = bin_boundaries_[num_depth_bins_] - bin_boundaries_[num_depth_bins_ - 1];
+        double width_ratio = last_bin_width / first_bin_width;
+        
+        std::cout << "[SOGMMap] 对数分箱统计:" << std::endl;
+        std::cout << "  最小分箱宽度: " << std::fixed << std::setprecision(4) << first_bin_width << "m" << std::endl;
+        std::cout << "  最大分箱宽度: " << std::fixed << std::setprecision(4) << last_bin_width << "m" << std::endl;
+        std::cout << "  宽度放大倍数: " << std::fixed << std::setprecision(2) << width_ratio << "x" << std::endl;
+        
+        // 显示一些关键距离落在哪个分箱
+        std::vector<double> key_distances = {0.5, 1.0, 2.0, 5.0, 10.0};
+        std::cout << "  关键距离的分箱索引:" << std::endl;
+        for (double dist : key_distances) {
+            if (dist >= binning_min_depth_ && dist <= binning_max_depth_) {
+                int bin_idx = depthToBinIndex(dist);
+                std::cout << "    " << dist << "m -> Bin[" << bin_idx << "]" << std::endl;
+            }
+        }
+    }
+    
+    std::cout << "[SOGMMap] 分箱边界初始化完成" << std::endl;
+}
+
+int SOGMMap::depthToBinIndex(double depth) const {
+    if (depth <= binning_min_depth_) return 0;
+    if (depth >= binning_max_depth_) return num_depth_bins_ - 1;
+    
+    // 二分查找确定分箱索引
+    auto it = std::lower_bound(bin_boundaries_.begin() + 1, bin_boundaries_.end(), depth);
+    return static_cast<int>(it - bin_boundaries_.begin() - 1);
+}
+
+void SOGMMap::precomputeLogBinnedIntegralImages(const cv::Mat& depth_image) {
+    if (!depth_binning_enabled_) {
+        return;
+    }
+    
+    auto start_time = std::chrono::high_resolution_clock::now();
+    
+    // 清空之前的积分图
+    cumulative_binned_integral_images_.clear();
+    cumulative_binned_integral_images_.resize(num_depth_bins_);
+    
+    // 创建所有分箱的二进制掩码
+    std::vector<cv::Mat> bin_masks(num_depth_bins_);
+    cv::Mat total_valid_mask;
+    
+    // 初始化掩码
+    for (int i = 0; i < num_depth_bins_; ++i) {
+        bin_masks[i] = cv::Mat::zeros(depth_image.rows, depth_image.cols, CV_8U);
+    }
+    total_valid_mask = cv::Mat::zeros(depth_image.rows, depth_image.cols, CV_8U);
+    
+    // 重置有效分箱范围
+    active_min_bin_ = num_depth_bins_;
+    active_max_bin_ = -1;
+    
+    // 遍历深度图，为每个像素确定所属分箱
+    for (int y = 0; y < depth_image.rows; ++y) {
+        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(y);
+        uint8_t* total_valid_row = total_valid_mask.ptr<uint8_t>(y);
+        
+        for (int x = 0; x < depth_image.cols; ++x) {
+            double pixel_depth = static_cast<double>(row_ptr[x]) * inv_depth_scaling_factor_;
+            
+            if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
+                total_valid_row[x] = 1;
+                
+                int bin_idx = depthToBinIndex(pixel_depth);
+                if (bin_idx >= 0 && bin_idx < num_depth_bins_) {
+                    bin_masks[bin_idx].at<uint8_t>(y, x) = 1;
+                    
+                    // 更新有效分箱范围
+                    active_min_bin_ = std::min(active_min_bin_, bin_idx);
+                    active_max_bin_ = std::max(active_max_bin_, bin_idx);
+                }
+            }
+        }
+    }
+    
+    // 计算总的有效像素积分图
+    cv::integral(total_valid_mask, total_valid_integral_, CV_32S);
+    
+    // 为每个分箱计算累积积分图
+    cv::Mat cumulative_mask = cv::Mat::zeros(depth_image.rows, depth_image.cols, CV_8U);
+    
+    for (int bin_idx = 0; bin_idx < num_depth_bins_; ++bin_idx) {
+        // 累积当前分箱到累积掩码中
+        cv::bitwise_or(cumulative_mask, bin_masks[bin_idx], cumulative_mask);
+        
+        // 使用OpenCV的积分图函数计算累积积分图
+        cv::integral(cumulative_mask, cumulative_binned_integral_images_[bin_idx], CV_32S);
+    }
+    
+    auto end_time = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
+    
+    static int frame_count = 0;
+    static double total_time = 0.0;
+    frame_count++;
+    total_time += duration.count() / 1000.0; // 转换为毫秒
+    
+    if (frame_count % 100 == 0) {
+        std::cout << "[SOGMMap v3.0] 累积分箱积分图预计算平均耗时: " 
+                  << (total_time / frame_count) << " ms/frame" << std::endl;
+        std::cout << "[SOGMMap v3.0] 有效分箱范围: [" << active_min_bin_ << ", " << active_max_bin_ << "]" << std::endl;
+        std::cout << "[SOGMMap v3.0] 使用cv::integral优化，支持O(1)范围查询" << std::endl;
+    }
+    
+    log_binned_images_ready_ = true;
+}
+
+DepthRegionQuery SOGMMap::queryVoxelDepthRegions(const cv::Rect& roi, float voxel_z_min, float voxel_z_max) const {
+    DepthRegionQuery result = {};
+    
+    if (!depth_binning_enabled_ || !log_binned_images_ready_) {
+        return result;
+    }
+    
+    // 确保ROI有效
+    cv::Rect safe_roi = roi;
+    safe_roi.x = std::max(0, safe_roi.x);
+    safe_roi.y = std::max(0, safe_roi.y);
+    safe_roi.width = std::min(safe_roi.width, depth_width_ - safe_roi.x);
+    safe_roi.height = std::min(safe_roi.height, depth_height_ - safe_roi.y);
+    
+    if (safe_roi.width <= 0 || safe_roi.height <= 0) {
+        return result;
+    }
+    
+    result.total_pixels = safe_roi.width * safe_roi.height;
+    
+    // 确定深度范围对应的分箱索引
+    int voxel_min_bin = depthToBinIndex(voxel_z_min);
+    int voxel_max_bin = depthToBinIndex(voxel_z_max);
+    
+    // 确保分箱索引有效
+    voxel_min_bin = std::max(0, std::min(voxel_min_bin, num_depth_bins_ - 1));
+    voxel_max_bin = std::max(0, std::min(voxel_max_bin, num_depth_bins_ - 1));
+    
+    int x1 = safe_roi.x;
+    int y1 = safe_roi.y;
+    int x2 = safe_roi.x + safe_roi.width;
+    int y2 = safe_roi.y + safe_roi.height;
+    
+    // 1. 计算体素前方的像素数量（深度 < voxel_z_min）
+    if (voxel_min_bin > 0) {
+        const cv::Mat& integral_img = cumulative_binned_integral_images_[voxel_min_bin - 1];
+        
+        result.pixels_before_voxel = integral_img.at<int>(y2, x2)
+                                   - integral_img.at<int>(y1, x2)
+                                   - integral_img.at<int>(y2, x1)
+                                   + integral_img.at<int>(y1, x1);
+    }
+    
+    // 2. 计算体素范围内的像素数量（voxel_z_min ≤ 深度 ≤ voxel_z_max）
+    int pixels_up_to_max = 0;
+    int pixels_up_to_min = 0;
+    
+    // 获取到voxel_z_max的累积像素数
+    if (voxel_max_bin < num_depth_bins_) {
+        const cv::Mat& integral_img = cumulative_binned_integral_images_[voxel_max_bin];
+        
+        pixels_up_to_max = integral_img.at<int>(y2, x2)
+                         - integral_img.at<int>(y1, x2)
+                         - integral_img.at<int>(y2, x1)
+                         + integral_img.at<int>(y1, x1);
+    }
+    
+    // 获取到voxel_z_min的累积像素数
+    if (voxel_min_bin > 0) {
+        const cv::Mat& integral_img = cumulative_binned_integral_images_[voxel_min_bin - 1];
+        
+        pixels_up_to_min = integral_img.at<int>(y2, x2)
+                         - integral_img.at<int>(y1, x2)
+                         - integral_img.at<int>(y2, x1)
+                         + integral_img.at<int>(y1, x1);
+    }
+    
+    result.pixels_in_voxel = pixels_up_to_max - pixels_up_to_min;
+    
+    // 3. 计算体素后方的像素数量（深度 > voxel_z_max）
+    // 总有效像素数 - 到voxel_z_max的累积像素数
+    int total_valid_pixels = total_valid_integral_.at<int>(y2, x2)
+                           - total_valid_integral_.at<int>(y1, x2)
+                           - total_valid_integral_.at<int>(y2, x1)
+                           + total_valid_integral_.at<int>(y1, x1);
+    
+    result.pixels_after_voxel = total_valid_pixels - pixels_up_to_max;
+    
+    // 确保结果合理
+    result.pixels_before_voxel = std::max(0, result.pixels_before_voxel);
+    result.pixels_in_voxel = std::max(0, result.pixels_in_voxel);
+    result.pixels_after_voxel = std::max(0, result.pixels_after_voxel);
+    
+    return result;
+}
+
+
+// 传统方法的回退版本 - 使用getDepthInterval中的采样方式
+DepthRegionQuery SOGMMap::queryVoxelDepthRegionsFallback(const cv::Mat &depth_image,
+                                                        int min_u, int max_u, int min_v, int max_v,
+                                                        double voxel_z_min, double voxel_z_max) const {
+    DepthRegionQuery result = {};
+    
+    // 计算patch的基本信息
+    int patch_width = max_u - min_u + 1;
+    int patch_height = max_v - min_v + 1;
+    int total_pixels_in_patch = patch_width * patch_height;
+    result.total_pixels = total_pixels_in_patch;
+    
+    // 根据总体素数量自适应选择采样比例（与getDepthInterval相同的策略）
+    double sampling_ratio;
+    if (total_pixels_in_patch <= 50) {
+        sampling_ratio = 1.0;  // 极小范围：全采样
+    } else if (total_pixels_in_patch <= 100) {
+        sampling_ratio = 0.64; // 小范围：高采样率
+    } else if (total_pixels_in_patch <= 500) {
+        sampling_ratio = 0.32; // 中等范围：中等采样率
+    } else if (total_pixels_in_patch <= 1000) {
+        sampling_ratio = 0.24; // 大范围：低采样率
+    } else {
+        sampling_ratio = 0.16; // 超大范围：很低采样率
+    }
+    
+    // 计算采样步长，确保至少采样一些点
+    int target_sample_count = static_cast<int>(total_pixels_in_patch * sampling_ratio);
+    target_sample_count = std::max(target_sample_count, 4); // 至少采样4个点
+    result.total_pixels = target_sample_count;
+    
+    // 根据目标采样数量计算步长
+    double target_samples_per_dim = sqrt(static_cast<double>(target_sample_count));
+    int step_u = std::max(1, static_cast<int>(patch_width / target_samples_per_dim + 0.5));
+    int step_v = std::max(1, static_cast<int>(patch_height / target_samples_per_dim + 0.5));
+    
+    // 确保步长不会导致采样点过少
+    step_u = std::min(step_u, patch_width);
+    step_v = std::min(step_v, patch_height);
+    
+    // 使用getDepthInterval中的倾斜采样模式
+    int row_offset = 0; // 每行的起始偏移量
+    
+    for (int v = min_v; v <= max_v; v += step_v) {
+        if (v < 0 || v >= depth_height_) continue;
+        
+        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
+        
+        // 计算当前行的起始u坐标，使用倾斜模式（与getDepthInterval相同）
+        int start_u = min_u + (row_offset % step_u);
+        
+        for (int u = start_u; u <= max_u; u += step_u) {
+            if (u < 0 || u >= depth_width_) continue;
+            
+            double pixel_depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
+            
+            // 检查是否为有效深度
+            if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
+                // 根据深度范围分类像素
+                if (pixel_depth < voxel_z_min) {
+                    result.pixels_before_voxel++;
+                } else if (pixel_depth > voxel_z_max) {
+                    result.pixels_after_voxel++;
+                } else {
+                    // voxel_z_min <= pixel_depth <= voxel_z_max
+                    result.pixels_in_voxel++;
+                }
+            }
+        }
+        
+        // 更新下一行的偏移量，形成倾斜采样模式（与getDepthInterval相同）
+        row_offset++;
+    }
+    
+    return result;
 }

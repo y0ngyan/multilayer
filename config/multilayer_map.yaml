@@ -24,16 +24,20 @@ OccMap:
   near_distance_threshold: 30
   far_distance_threshold: 35
 
-  min_valid_ratio_sub: 0.3
+  min_valid_ratio_sub: 0.5
   min_valid_ratio_voxel: 0.15
   min_valid_ratio_block: 0.2
 
   valid_ratio_base: 1.0       # 基础比例 (理想情况下的valid_ratio)
-  valid_ratio_min: 0.1       # 最小比例 (最差情况下的valid_ratio)
-  distance_decay_rate: 0.15   # 距离衰减系数 k_d
+  valid_ratio_min: 0.2       # 最小比例 (最差情况下的valid_ratio)
+  distance_decay_rate: 0.1 #距离衰减系数 k_d
   consistency_factor: 5.0  # 一致性因子 k_c
 
   min_valid_ratio_ratio: 0.1
+
+  # 基于比例的性能优化参数
+  occlusion_ratio_threshold: 0.95   # 遮挡判断的比例阈值
+  free_ratio_threshold: 0.95        # 自由判断的比例阈值
 
   depth_threshold_subvoxel: 0.0           # 体素z距离与像素平均值距离比较阈值
   depth_threshold_voxel: 0.0        # 体素z距离与体素平均值距离比较阈值

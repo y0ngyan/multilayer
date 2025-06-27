@@ -347,14 +347,15 @@ void updateMapCallback(const ros::TimerEvent &)
     depth_need_update_ = false;
 
     update_num++;
-    occ_all_t = occ_all_t + (t2 - t1).toSec();
-    if ((t2 - t1).toSec() > occ_max_t)
-        occ_max_t = (t2 - t1).toSec();
+    double current_time_ms = (t2 - t1).toSec() * 1000.0;
+    occ_all_t = occ_all_t + current_time_ms;
+    if (current_time_ms > occ_max_t)
+        occ_max_t = current_time_ms;
 
     if (update_num % 10 == 0)
     {
         std::cout << "[Occupancy] "
-                  << "max time: " << occ_max_t << ", average time: " << occ_all_t / update_num << ", time: " << (t2 - t1).toSec() << std::endl;
+                  << "max time: " << occ_max_t << "ms, average time: " << occ_all_t / update_num << "ms, time: " << current_time_ms << "ms" << std::endl;
     }
     // ROS_INFO_STREAM("update map done, update num: " << update_num);
 }

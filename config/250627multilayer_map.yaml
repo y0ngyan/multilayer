@@ -7,43 +7,53 @@ OccMap:
   # map_z: 15 # (unit: m)
   # voxel_depth: 1
   # block_depth: 3
-  resolution: 0.03 # (unit: m)
-  map_x: 40 # (unit: m)
-  map_y: 40 # (unit: m)
-  map_z: 15 # (unit: m)
-  voxel_depth: 2
-  block_depth: 4
-  near_distance_threshold: 8
-  far_distance_threshold: 10
-  # resolution: 0.2 # (unit: m)
-  # map_x: 80 # (unit: m)
-  # map_y: 80 # (unit: m)
-  # map_z: 40 # (unit: m)
+  # resolution: 0.05 # (unit: m)
+  # map_x: 40 # (unit: m)
+  # map_y: 40 # (unit: m)
+  # map_z: 15 # (unit: m)
   # voxel_depth: 1
   # block_depth: 2
-  # near_distance_threshold: 20
-  # far_distance_threshold: 30
+  # near_distance_threshold: 8
+  # far_distance_threshold: 10
+  resolution: 0.1 # (unit: m)
+  map_x: 80 # (unit: m)
+  map_y: 80 # (unit: m)
+  map_z: 40 # (unit: m)
+  voxel_depth: 2
+  block_depth: 3
+  near_distance_threshold: 30
+  far_distance_threshold: 35
 
-  min_valid_ratio_sub: 0.1
+  min_valid_ratio_sub: 0.3
   min_valid_ratio_voxel: 0.15
   min_valid_ratio_block: 0.2
 
-  valid_ratio_base: 0.9       # 基础比例 (理想情况下的valid_ratio)
+  valid_ratio_base: 1.0       # 基础比例 (理想情况下的valid_ratio)
   valid_ratio_min: 0.1       # 最小比例 (最差情况下的valid_ratio)
-  angle_ratio_min: 0.1        # 角度调制函数的最小因子 C_a
-  angle_power: 1.0            # 角度调制的指数 p
   distance_decay_rate: 0.15   # 距离衰减系数 k_d
   consistency_factor: 5.0  # 一致性因子 k_c
 
   min_valid_ratio_ratio: 0.1
 
-  depth_threshold_subvoxel: -0.01           # 体素z距离与像素平均值距离比较阈值
+  depth_threshold_subvoxel: 0.0           # 体素z距离与像素平均值距离比较阈值
   depth_threshold_voxel: 0.0        # 体素z距离与体素平均值距离比较阈值
   depth_threshold_block: 0.0            # 体素z距离与体素平均值距离比较阈值
 
   sub_radius_ratio: 0.5
   voxel_radius_ratio: 0.5
   block_radius_ratio: 0.5
+
+# 深度分箱积分图配置
+depth_binning:
+  enabled: 1
+  num_bins: 64
+  strategy: "Logarithmic"
+  # strategy: "linear"
+  min_depth: 0.1
+  max_depth: 40.0
+  occlusion_ratio_threshold: 0.999  # 遮挡判断阈值（95%）
+  free_ratio_threshold: 0.999       # 自由判断阈值（95%）
+  log_base: 1.1                     # 对数分箱底数
 
 SemanticKITTI:
   enable_auto_save: 0      # 是否启用自动保存
@@ -111,7 +121,7 @@ DepthCamera:
   cy: 240.0
 
   k_depth_scaling_factor: 1000
-  depth_maxdist: 10.0
+  depth_maxdist: 40.0
   depth_mindist: 0.1
   depth_filter_margin: 10
   skip_pixel: 4

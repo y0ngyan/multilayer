@@ -154,14 +154,14 @@ struct SubVoxelProjectionResult {
 
 // 返回一个包含统计结果的结构体，更清晰
 struct DepthPatchStats {
-    double min_depth;
-    double max_depth;
-    double mean_depth;
-    double std_dev;
-    double valid_pixel_ratio;
-    int total_pixels;
-    int valid_pixels;
-    bool has_valid_data;
+    bool has_valid_data = false;
+    int total_pixels = 0;                    // 总像素数量
+    int valid_pixels = 0;                    // 体素范围内的像素数量
+    double pixels_before_ratio = 0.0;        // 体素前方像素占总像素的比例
+    double pixels_after_ratio = 0.0;         // 体素后方像素占总像素的比例
+    double pixels_in_voxel_ratio = 0.0;      // 体素范围内像素占总像素的比例
+    double mean_depth = 0.0;                 // 平均深度
+    double std_dev = 0.0;                    // 标准差
 };
 
 static const int NUM_BLOCK_MUTEXES = 32; // 块互斥锁数量
@@ -271,6 +271,11 @@ private:
     cv::Mat depth_squared_integral_; // 深度值平方的积分图像
     cv::Mat depth_valid_count_;    // 有效像素计数的积分图像
     bool integral_images_ready_ = false; // 标记积分图像是否已准备好
+    
+    // 遮挡和自由判断的阈值
+    double occlusion_ratio_threshold_ = 0.95;  // 遮挡判断阈值（95%）
+    double free_ratio_threshold_ = 0.95;       // 自由判断阈值（95%）
+    
      // 预计算积分图像函数
     void precomputeDepthIntegralImage(const cv::Mat &depth_image);
     // 使用积分图像的深度统计函数
@@ -307,14 +312,6 @@ private:
     
     // 极角到像素坐标的转换
     void polarToPixel(double azimuth, double elevation, int& u, int& v);
-    // 将此新函数添加到 src/MultiLayerSOGMMap.cpp 中
-    bool getDepthInterval(const cv::Mat &depth_image,
-                               int min_u, int max_u, int min_v, int max_v,
-                               double voxel_z_min, double voxel_z_max,
-                               double& sensor_z_min, double& sensor_z_max,
-                               int& valid_pixels,
-                               int& total_pixels,
-                               double height);
     DepthPatchStats getDepthPatchStats(const cv::Mat &depth_image,
                                             int min_u, int max_u, int min_v, int max_v,
                                             double voxel_z_min, double voxel_z_max);
