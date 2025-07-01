@@ -250,9 +250,6 @@ void SOGMMap::update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointClo
         }
     }
 
-    // 预计算积分图像
-    precomputeDepthIntegralImage(depth_image);
-
     slideMap(camera_pos);
     // ros::Time t1 = ros::Time::now();
     raycastProcess(ptws_hit_ptr, ptws_miss_ptr, camera_pos);
@@ -826,28 +823,6 @@ void SOGMMap::raycastProcess(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::
     
     // 更新处理的块数量统计
     processed_blocks_count_ = total_processed_count;
-}
-
-double SOGMMap::getAdaptiveValidRatio(double distance, LayerType layer) const {
-    double ratio = 1.0; // 默认值
-    switch (layer) {
-        case LayerType::SUBVOXEL:
-            ratio = 0.9 * exp(-0.15 * distance) + 0.05;
-            return std::max(ratio, MIN_VALID_RATIO_RATIO_);  
-        case LayerType::VOXEL:
-            if (distance <= near_distance_threshold_) {
-                ratio = exp(-0.2 * distance);
-            }
-            else {
-                ratio = 0.75 * exp(-0.1 * (distance - far_distance_threshold_));
-            }
-            return std::max(ratio, MIN_VALID_RATIO_RATIO_);
-        case LayerType::BLOCK:
-            ratio = 0.75 * exp(-0.1 * distance);
-            return std::max(ratio, MIN_VALID_RATIO_RATIO_);
-        default:
-            return 1.0;
-    }
 }
 
 double SOGMMap::getAdaptiveValidRatio(double distance, double normalized_std_dev) const {
@@ -2001,6 +1976,118 @@ void SOGMMap::computeAngularBounds(const Eigen::Vector3d& center_camera, double 
     while (max_azimuth > M_PI) max_azimuth -= 2 * M_PI;
 }
 
+DepthPatchStats SOGMMap::getDepthPatchStatsFromPyramid(int level,
+    int min_u, int max_u, int min_v, int max_v,
+    double voxel_z_min, double voxel_z_max) {
+    
+    DepthPatchStats stats = {};
+    
+    if (level >= depth_pyramid_.depth_levels.size()) {
+        stats.has_valid_data = false;
+        return stats;
+    }
+    
+    const cv::Mat& depth_image = depth_pyramid_.depth_levels[level];
+    double scale_factor = depth_pyramid_.scale_factors[level];
+    int level_width = depth_pyramid_.level_sizes[level].first;
+    int level_height = depth_pyramid_.level_sizes[level].second;
+    
+    // 将原图坐标转换到当前层级坐标
+    int scaled_min_u = static_cast<int>(min_u * scale_factor);
+    int scaled_max_u = static_cast<int>(max_u * scale_factor);
+    int scaled_min_v = static_cast<int>(min_v * scale_factor);
+    int scaled_max_v = static_cast<int>(max_v * scale_factor);
+    
+    // 确保坐标在图像范围内
+    scaled_min_u = std::max(0, std::min(scaled_min_u, level_width - 1));
+    scaled_max_u = std::max(0, std::min(scaled_max_u, level_width - 1));
+    scaled_min_v = std::max(0, std::min(scaled_min_v, level_height - 1));
+    scaled_max_v = std::max(0, std::min(scaled_max_v, level_height - 1));
+    
+    // **使用原始积分图计算均值和标准差（所有层级都使用这个方法）**
+    if (integral_images_ready_) {
+        // 使用原图坐标在积分图中计算统计值
+        double sum = depth_integral_.at<double>(max_v+1, max_u+1) 
+                   - depth_integral_.at<double>(max_v+1, min_u)
+                   - depth_integral_.at<double>(min_v, max_u+1)
+                   + depth_integral_.at<double>(min_v, min_u);
+                   
+        double squared_sum = depth_squared_integral_.at<double>(max_v+1, max_u+1)
+                           - depth_squared_integral_.at<double>(max_v+1, min_u)
+                           - depth_squared_integral_.at<double>(min_v, max_u+1)
+                           + depth_squared_integral_.at<double>(min_v, min_u);
+                           
+        int valid_count_integral = depth_valid_count_.at<int>(max_v+1, max_u+1)
+                                 - depth_valid_count_.at<int>(max_v+1, min_u)
+                                 - depth_valid_count_.at<int>(min_v, max_u+1)
+                                 + depth_valid_count_.at<int>(min_v, min_u);
+        
+        if (valid_count_integral > 0) {
+            stats.has_valid_data = true;
+            stats.mean_depth = sum / valid_count_integral;
+            
+            // 计算标准差
+            double variance = (squared_sum / valid_count_integral) - (stats.mean_depth * stats.mean_depth);
+            stats.std_dev = std::sqrt(std::max(0.0, variance));
+        } else {
+            stats.has_valid_data = false;
+            return stats;
+        }
+    } else {
+        // 如果积分图不可用，回退到直接计算（这种情况不应该发生）
+        stats.has_valid_data = false;
+        return stats;
+    }
+    
+    // **对当前层级的深度图进行全采样计算像素比例**
+    stats.total_pixels = (scaled_max_u - scaled_min_u + 1) * (scaled_max_v - scaled_min_v + 1);
+    
+    int pixels_before_count = 0;
+    int pixels_after_count = 0;
+    int pixels_in_voxel_count = 0;
+    int total_sampled = 0;
+    
+    // 全采样当前层级的深度图
+    for (int v = scaled_min_v; v <= scaled_max_v; ++v) {
+        if (v >= level_height) break;
+        
+        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
+        for (int u = scaled_min_u; u <= scaled_max_u; ++u) {
+            if (u >= level_width) break;
+            
+            double pixel_depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
+            
+            if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
+                total_sampled++;
+                
+                if (pixel_depth < voxel_z_min) {
+                    pixels_before_count++;
+                } else if (pixel_depth > voxel_z_max) {
+                    pixels_after_count++;
+                } else {
+                    pixels_in_voxel_count++;
+                }
+            }
+        }
+    }
+    
+    // 计算比例统计量
+    if (total_sampled > 0) {
+        stats.pixels_before_ratio = static_cast<double>(pixels_before_count) / total_sampled;
+        stats.pixels_after_ratio = static_cast<double>(pixels_after_count) / total_sampled;
+        stats.pixels_in_voxel_ratio = static_cast<double>(pixels_in_voxel_count) / total_sampled;
+        stats.valid_pixels = pixels_in_voxel_count;
+    } else {
+        // 如果当前层级没有有效像素，但积分图有统计信息，则设置默认比例
+        stats.pixels_before_ratio = 0.0;
+        stats.pixels_after_ratio = 0.0;
+        stats.pixels_in_voxel_ratio = 0.0;
+        stats.valid_pixels = 0;
+    }
+    
+    return stats;
+}
+
 DepthPatchStats SOGMMap::getDepthPatchStatsFromIntegral(const cv::Mat &depth_image,
     int min_u, int max_u, int min_v, int max_v, 
     double voxel_z_min, double voxel_z_max) {
@@ -2124,7 +2211,17 @@ DepthPatchStats SOGMMap::getDepthPatchStatsFromIntegral(const cv::Mat &depth_ima
 DepthPatchStats SOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
                                          int min_u, int max_u, int min_v, int max_v,
                                          double voxel_z_min, double voxel_z_max) {
+                                            
+    // 计算投影区域面积
+    int projection_area = (max_u - min_u + 1) * (max_v - min_v + 1);
     
+    // **优先使用金字塔版本**
+    if (pyramid_ready_) {
+        int pyramid_level = selectPyramidLevel(projection_area);
+        return getDepthPatchStatsFromPyramid(pyramid_level, min_u, max_u, min_v, max_v, 
+                                           voxel_z_min, voxel_z_max);
+    }
+
     // 如果积分图像已准备好，使用积分图像版本
     if (integral_images_ready_) {
         return getDepthPatchStatsFromIntegral(depth_image, min_u, max_u, min_v, max_v, voxel_z_min, voxel_z_max);
@@ -2666,7 +2763,10 @@ bool SOGMMap::createDirectoryIfNotExists(const std::string& path) {
 }
 
 void SOGMMap::precomputeDepthIntegralImage(const cv::Mat &depth_image) {
-    // 创建积分图像，尺寸为 (rows+1) x (cols+1)
+    // 1. 构建深度图金字塔
+    buildDepthPyramid(depth_image);
+    
+    // 2. 只为原始深度图构建积分图像
     depth_integral_.create(depth_image.rows+1, depth_image.cols+1, CV_64F);
     depth_squared_integral_.create(depth_image.rows+1, depth_image.cols+1, CV_64F);
     depth_valid_count_.create(depth_image.rows+1, depth_image.cols+1, CV_32S);
@@ -2690,21 +2790,6 @@ void SOGMMap::precomputeDepthIntegralImage(const cv::Mat &depth_image) {
         for(int x = 0; x < depth_image.cols; ++x) {
             double pixel_depth = static_cast<double>(row_ptr[x]) * inv_depth_scaling_factor_;
             
-            // 上一行的累积值
-            double prev_sum = depth_integral_.at<double>(y, x+1);
-            double prev_sum_squared = depth_squared_integral_.at<double>(y, x+1);
-            int prev_count = depth_valid_count_.at<int>(y, x+1);
-            
-            // 左侧单元格的累积值
-            double left_sum = depth_integral_.at<double>(y+1, x);
-            double left_sum_squared = depth_squared_integral_.at<double>(y+1, x);
-            int left_count = depth_valid_count_.at<int>(y+1, x);
-            
-            // 左上角单元格的累积值(需要减去，因为在prev_sum和left_sum中被重复计算)
-            double diag_sum = depth_integral_.at<double>(y, x);
-            double diag_sum_squared = depth_squared_integral_.at<double>(y, x);
-            int diag_count = depth_valid_count_.at<int>(y, x);
-            
             // 当前像素的值
             double curr_sum = 0;
             double curr_sum_squared = 0;
@@ -2718,11 +2803,252 @@ void SOGMMap::precomputeDepthIntegralImage(const cv::Mat &depth_image) {
             }
             
             // 更新积分图像
-            depth_integral_.at<double>(y+1, x+1) = prev_sum + left_sum - diag_sum + curr_sum;
-            depth_squared_integral_.at<double>(y+1, x+1) = prev_sum_squared + left_sum_squared - diag_sum_squared + curr_sum_squared;
-            depth_valid_count_.at<int>(y+1, x+1) = prev_count + left_count - diag_count + curr_count;
+            depth_integral_.at<double>(y+1, x+1) = depth_integral_.at<double>(y, x+1) + 
+                                                  depth_integral_.at<double>(y+1, x) - 
+                                                  depth_integral_.at<double>(y, x) + curr_sum;
+            
+            depth_squared_integral_.at<double>(y+1, x+1) = depth_squared_integral_.at<double>(y, x+1) + 
+                                                          depth_squared_integral_.at<double>(y+1, x) - 
+                                                          depth_squared_integral_.at<double>(y, x) + curr_sum_squared;
+            
+            depth_valid_count_.at<int>(y+1, x+1) = depth_valid_count_.at<int>(y, x+1) + 
+                                                  depth_valid_count_.at<int>(y+1, x) - 
+                                                  depth_valid_count_.at<int>(y, x) + curr_count;
         }
     }
     
     integral_images_ready_ = true;
+}
+
+void SOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
+    depth_pyramid_.clear();
+    
+    // 第0层：原始图像
+    depth_pyramid_.depth_levels.push_back(depth_image.clone());
+    depth_pyramid_.scale_factors.push_back(1.0);
+    depth_pyramid_.level_sizes.push_back({depth_image.cols, depth_image.rows});
+    
+    // 构建金字塔的其他层级
+    cv::Mat current_level = depth_image.clone();
+    
+    for (int level = 1; level < depth_pyramid_.max_levels; ++level) {
+        cv::Mat next_level;
+        int new_width = current_level.cols / 2;
+        int new_height = current_level.rows / 2;
+        
+        // 防止尺寸过小
+        if (new_width < 32 || new_height < 32) {
+            break;
+        }
+        
+        // 使用均值池化进行下采样
+        poolDepthImage(current_level, next_level, new_width, new_height);
+        
+        depth_pyramid_.depth_levels.push_back(next_level);
+        depth_pyramid_.scale_factors.push_back(1.0 / (1 << level)); // 2^(-level)
+        depth_pyramid_.level_sizes.push_back({new_width, new_height});
+        
+        current_level = next_level;
+    }
+    
+    pyramid_ready_ = true;
+}
+
+
+void SOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
+    dst.create(dst_height, dst_width, CV_16U);
+    
+    double scale_x = static_cast<double>(src.cols) / dst_width;
+    double scale_y = static_cast<double>(src.rows) / dst_height;
+    
+    for (int y = 0; y < dst_height; ++y) {
+        uint16_t* dst_row = dst.ptr<uint16_t>(y);
+        
+        for (int x = 0; x < dst_width; ++x) {
+            // 计算源图像中对应的区域
+            int src_x_start = static_cast<int>(x * scale_x);
+            int src_x_end = static_cast<int>((x + 1) * scale_x);
+            int src_y_start = static_cast<int>(y * scale_y);
+            int src_y_end = static_cast<int>((y + 1) * scale_y);
+            
+            // 确保边界安全
+            src_x_end = std::min(src_x_end, src.cols);
+            src_y_end = std::min(src_y_end, src.rows);
+            
+            // 计算区域内有效深度值的均值
+            double sum = 0.0;
+            int count = 0;
+            
+            for (int sy = src_y_start; sy < src_y_end; ++sy) {
+                const uint16_t* src_row = src.ptr<uint16_t>(sy);
+                for (int sx = src_x_start; sx < src_x_end; ++sx) {
+                    uint16_t depth_val = src_row[sx];
+                    double depth = static_cast<double>(depth_val) * inv_depth_scaling_factor_;
+                    
+                    if (depth > depth_mindist_ && depth < depth_maxdist_) {
+                        sum += depth_val;
+                        count++;
+                    }
+                }
+            }
+            
+            // 如果区域内有有效深度值，使用均值；否则设为0
+            if (count > 0) {
+                dst_row[x] = static_cast<uint16_t>(sum / count);
+            } else {
+                dst_row[x] = 0;
+            }
+        }
+    }
+}
+
+int SOGMMap::selectPyramidLevel(int projection_area) const {
+    // 根据投影面积选择合适的金字塔层级
+    for (int level = 0; level < 4; ++level) {
+        if (projection_area <= pyramid_area_threshold_[level] || 
+            level >= depth_pyramid_.depth_levels.size() - 1) {
+            return level;
+        }
+    }
+    return depth_pyramid_.depth_levels.size() - 1;
+}
+
+inline Eigen::Vector3d SOGMMap::pixelToWorld(int u, int v, double depth, 
+                                             const Eigen::Matrix3d &R_C_2_W,
+                                             const Eigen::Vector3d &T_C_2_W) const {
+    Eigen::Vector3d pt_c;
+    pt_c(0) = (u - cx_) * depth / fx_;
+    pt_c(1) = (v - cy_) * depth / fy_;
+    pt_c(2) = depth;
+    return R_C_2_W * pt_c + T_C_2_W;
+}
+
+void SOGMMap::processDepthImageOnce(const cv::Mat &depth_image, 
+                                   const Eigen::Matrix3d &R_C_2_W,
+                                   const Eigen::Vector3d &T_C_2_W,
+                                   pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr,
+                                   pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
+                                   Eigen::Vector3d &local_map_boundary_min,
+                                   Eigen::Vector3d &local_map_boundary_max,
+                                   const int depth_filter_margin) {
+    
+    // 清空输入的点云
+    ptws_hit_ptr->clear();
+    ptws_miss_ptr->clear();
+    
+    // 获取深度图尺寸
+    int cols = depth_image.cols;
+    int rows = depth_image.rows;
+    
+    // 预分配内存以提高效率
+    size_t estimated_points = (rows / skip_pixel_) * (cols / skip_pixel_);
+    ptws_hit_ptr->reserve(estimated_points);
+    ptws_miss_ptr->reserve(estimated_points / 10); // 估计miss点较少
+    
+    // === 步骤1: 创建积分图像的临时数据结构 ===
+    depth_integral_.create(rows + 1, cols + 1, CV_64F);
+    depth_squared_integral_.create(rows + 1, cols + 1, CV_64F);
+    depth_valid_count_.create(rows + 1, cols + 1, CV_32S);
+    
+    // 初始化第一行和第一列为0
+    for(int x = 0; x <= cols; ++x) {
+        depth_integral_.at<double>(0, x) = 0.0;
+        depth_squared_integral_.at<double>(0, x) = 0.0;
+        depth_valid_count_.at<int>(0, x) = 0;
+    }
+    for(int y = 1; y <= rows; ++y) {
+        depth_integral_.at<double>(y, 0) = 0.0;
+        depth_squared_integral_.at<double>(y, 0) = 0.0;
+        depth_valid_count_.at<int>(y, 0) = 0;
+    }
+    
+    // === 步骤2: 构建深度图金字塔 ===
+    buildDepthPyramid(depth_image);
+    
+    // 初始化边界
+    Eigen::Vector3d camera_pos = T_C_2_W;
+    local_map_boundary_min = camera_pos;
+    local_map_boundary_max = camera_pos;
+    
+    // === 步骤3: 统一遍历深度图 ===
+    std::vector<double> row_cumsum(cols + 1, 0.0);
+    std::vector<double> row_cumsum_squared(cols + 1, 0.0);
+    std::vector<int> row_cumcount(cols + 1, 0);
+    
+    for (int v = 0; v < rows; ++v) {
+        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
+        
+        // 重置行累计值
+        std::fill(row_cumsum.begin(), row_cumsum.end(), 0.0);
+        std::fill(row_cumsum_squared.begin(), row_cumsum_squared.end(), 0.0);
+        std::fill(row_cumcount.begin(), row_cumcount.end(), 0);
+        
+        for (int u = 0; u < cols; ++u) {
+            double depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
+            
+            // === 3.1: 更新积分图像 ===
+            double curr_sum = 0.0;
+            double curr_sum_squared = 0.0;
+            int curr_count = 0;
+            
+            if (depth > depth_mindist_ && depth < depth_maxdist_) {
+                curr_sum = depth;
+                curr_sum_squared = depth * depth;
+                curr_count = 1;
+            }
+            
+            // 更新行累计值
+            row_cumsum[u + 1] = row_cumsum[u] + curr_sum;
+            row_cumsum_squared[u + 1] = row_cumsum_squared[u] + curr_sum_squared;
+            row_cumcount[u + 1] = row_cumcount[u] + curr_count;
+            
+            // 更新积分图像
+            depth_integral_.at<double>(v + 1, u + 1) = 
+                depth_integral_.at<double>(v, u + 1) + row_cumsum[u + 1];
+            depth_squared_integral_.at<double>(v + 1, u + 1) = 
+                depth_squared_integral_.at<double>(v, u + 1) + row_cumsum_squared[u + 1];
+            depth_valid_count_.at<int>(v + 1, u + 1) = 
+                depth_valid_count_.at<int>(v, u + 1) + row_cumcount[u + 1];
+            
+            // === 3.2: 采样生成点云（仅在采样点处执行）===
+            if (v >= depth_filter_margin && v < rows - depth_filter_margin && 
+                u >= depth_filter_margin && u < cols - depth_filter_margin &&
+                (v - depth_filter_margin) % skip_pixel_ == 0 && 
+                (u - depth_filter_margin) % skip_pixel_ == 0) {
+                
+                if (row_ptr[u] == 0 || depth > depth_maxdist_) {
+                    // Miss点：使用最大深度
+                    Eigen::Vector3d pt_w = pixelToWorld(u, v, depth_maxdist_, R_C_2_W, T_C_2_W);
+                    
+                    pcl::PointXYZ pt;
+                    pt.x = pt_w(0);
+                    pt.y = pt_w(1);
+                    pt.z = pt_w(2);
+                    ptws_miss_ptr->push_back(pt);
+                    
+                    // 更新边界
+                    local_map_boundary_min = local_map_boundary_min.cwiseMin(pt_w);
+                    local_map_boundary_max = local_map_boundary_max.cwiseMax(pt_w);
+                    
+                } else if (depth >= depth_mindist_) {
+                    // Hit点：使用实际深度
+                    Eigen::Vector3d pt_w = pixelToWorld(u, v, depth, R_C_2_W, T_C_2_W);
+                    
+                    pcl::PointXYZ pt;
+                    pt.x = pt_w(0);
+                    pt.y = pt_w(1);
+                    pt.z = pt_w(2);
+                    ptws_hit_ptr->push_back(pt);
+                    
+                    // 更新边界
+                    local_map_boundary_min = local_map_boundary_min.cwiseMin(pt_w);
+                    local_map_boundary_max = local_map_boundary_max.cwiseMax(pt_w);
+                }
+            }
+        }
+    }
+    
+    // 标记各种预处理完成
+    integral_images_ready_ = true;
+    pyramid_ready_ = true;
 }

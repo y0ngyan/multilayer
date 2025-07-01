@@ -45,23 +45,24 @@ LiDAR:
   # 激光雷达参数
   fov_theta_range: [-35.2, 35.2]  # 水平视场角范围 (度)
   fov_phi_range: [-38.7, 38.7]    # 垂直视场角范围 (度)
-  fov_depth: 60.0                  # 最大探测距离 (米)
-  sensor_res_hor: 0.2             # 水平分辨率 (度)
-  sensor_res_vert: 0.8            # 垂直分辨率 (度)
+  fov_depth: [60.0]                  # 最大探测距离 (米)
+  sensor_res_hor: [0.2]             # 水平分辨率 (度)
+  sensor_res_vert: [0.8]            # 垂直分辨率 (度)
   
   # 处理参数
   depth_mindist: 0.1
   depth_filter_margin: 20
   skip_pixel: 4
   min_valid_ratio: 0.1
-  k_depth_scaling_factor: 1
+  k_depth_scaling_factor: 1000
   
   # 坐标系变换参数
   R_C_2_B: !!opencv-matrix #normal realsense
     rows: 3
     cols: 3
     dt: d
-    data: [0, 0, 1, -1, 0, 0, 0, -1, 0]
+    # data: [0, 0, 1, -1, 0, 0, 0, -1, 0]
+    data: [1, 0, 0, 0, 1, 0, 0, 0, 1]
 
   T_C_2_B: !!opencv-matrix
     rows: 1

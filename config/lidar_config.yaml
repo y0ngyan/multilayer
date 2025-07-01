@@ -1,0 +1,30 @@
+# LiDAR Sensor Configuration
+
+# # --- 话题名称 ---
+# # lidar_topic: "/livox/pointcloud2"  # 输入的点云话题
+# lidar_topic: "/velodyne_points"  # 输入的点云话题
+# depth_topic: "/depth_image"      # 输出的深度图话题
+
+# # --- 视场角 (Field of View) ---
+# # 水平视场角范围 (单位: 度). 对于360度雷达, 使用 [-180, 180]
+# fov_theta_range: [-180.0, 180.0]
+
+# # 垂直视场角范围 (单位: 度).
+# fov_phi_range: [-25.24, 4.12]
+
+# # --- 分辨率 ---
+# # 水平角分辨率 (单位: 度). 如果是分段分辨率, 可以写成数组形式, 如 [0.1, 0.2]
+# sensor_res_hor: [0.12]
+
+# # 垂直角分辨率 (单位: 度).
+# sensor_res_vert: [0.4]
+
+# # --- 探测距离 ---
+# # 最大有效探测距离 (单位: 米)
+# fov_depth: 120.0
+
+fov_theta_range: [-35.2, 35.2]  # 水平视场角范围 (度)
+fov_phi_range: [-38.7, 38.7]    # 垂直视场角范围 (度)
+fov_depth: 60.0                  # 最大探测距离 (米)
+sensor_res_hor: [0.2]             # 水平分辨率 (度)
+sensor_res_vert: [0.8]            # 垂直分辨率 (度)

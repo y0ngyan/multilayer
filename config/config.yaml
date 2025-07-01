@@ -1,0 +1,26 @@
+# 传感器配置参数
+sensor_config:
+  # 水平视场角范围 (theta), 单位: 度
+  # 例如: [-180, 180] 表示360度
+  fov_theta_range_deg: [-180.0, 180.0]
+
+  # 垂直视场角范围 (phi), 单位: 度
+  # 例如: Velodyne VLP-16 的范围是 [-15.0, 15.0]
+  # 注意：这里需要根据您的代码逻辑提供分段范围，例如：
+  fov_phi_range_deg: [-25.24, 4.12]
+
+  # 水平角分辨率, 单位: 度
+  # 必须比 fov_theta_range_deg 的分段少一个
+  sensor_res_hor_deg: [0.12]
+
+  # 垂直角分辨率, 单位: 度
+  # 必须比 fov_phi_range_deg 的分段少一个
+  sensor_res_vert_deg: [0.4]
+
+  # 最大探测距离
+  fov_depth: 120.0
+
+# 话题名称
+topics:
+  pointcloud_in: "/velodyne_points"
+  depth_map_out: "/depth_image"

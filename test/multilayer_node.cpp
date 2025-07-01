@@ -226,89 +226,31 @@ void depthOdomCallback(const sensor_msgs::ImageConstPtr &img, const nav_msgs::Od
 
     cv_ptr->image.copyTo(camData_.depth_image);
 
-    camData_.ptws_hit.clear();
-    camData_.ptws_miss.clear();
-
-    Eigen::Vector3d pt_w;
-    pcl::PointXYZ pt;
-    double depth;
-
-    uint16_t *row_ptr;
-    int cols = camData_.depth_image.cols;
-    int rows = camData_.depth_image.rows;
-
-    const double inv_factor = 1.0 / camData_.k_depth_scaling_factor;
-
-    if (true)
+    static int frame_count = 0;
+    static double total_time = 0.0;
+    frame_count++;
+    ros::Time t1, t2;
+    t1 = ros::Time::now();
     {
-        local_map_boundary_max_ = camData_.camera_pos;
-        local_map_boundary_min_ = camData_.camera_pos;
+        std::lock_guard<std::mutex> lock(map_mutex_);
+        map_.processDepthImageOnce(camData_.depth_image, 
+                                  camData_.R_C_2_W, 
+                                  camData_.T_C_2_W,
+                                  &camData_.ptws_hit, 
+                                  &camData_.ptws_miss,
+                                  local_map_boundary_min_,
+                                  local_map_boundary_max_,
+                                  camData_.depth_filter_margin);
+    }
+    t2 = ros::Time::now();
+    double current_time_ms = (t2 - t1).toSec() * 1000.0;
+    total_time += current_time_ms;
+    if (frame_count % 10 == 0)
+    {
+        std::cout << "[Occupancy] "
+                  << "current time: " << current_time_ms << "ms, average time: " << total_time / frame_count << "ms" << std::endl;
     }
 
-    // depth_filter_margin：参数为0，表示不对深度图像进行裁剪
-    // skip_pixel：参数为4，表示每隔4个像素采样一次
-    for (int v = camData_.depth_filter_margin; v < rows - camData_.depth_filter_margin; v += camData_.skip_pixel)
-    {
-        // ptr<uint16_t>(v) 方法用于获取深度图像中第 v 行的指针，并将其转换为指向 uint16_t 类型数据的指针
-        // camData_.depth_filter_margin 是一个偏移量，以便跳过图像行的前几个像素
-        row_ptr = camData_.depth_image.ptr<uint16_t>(v) + camData_.depth_filter_margin;
-
-        for (int u = camData_.depth_filter_margin; u < cols - camData_.depth_filter_margin; u += camData_.skip_pixel)
-        {
-            depth = (*row_ptr) * inv_factor;
-            row_ptr = row_ptr + camData_.skip_pixel;
-
-            if (*row_ptr == 0 || depth > camData_.depth_maxdist)
-            {
-                depth = camData_.depth_maxdist;
-
-                pt_w(0) = (u - camData_.cx) * depth / camData_.fx;
-                pt_w(1) = (v - camData_.cy) * depth / camData_.fy;
-                pt_w(2) = depth;
-                // TODO！！理解变换矩阵
-                // pt_{W}=R_{WC}*pt_{C}+T_{WC}
-                // DONE！！！
-                pt_w = camData_.R_C_2_W * pt_w + camData_.T_C_2_W;
-
-                pt.x = pt_w(0);
-                pt.y = pt_w(1);
-                pt.z = pt_w(2);
-
-                // 深度值超过最大深度值，则将深度值设置为最大深度距离
-                // 将对应的三维点添加到未命中点云中
-                camData_.ptws_miss.points.push_back(pt);
-            }
-            else if (depth < camData_.depth_mindist)
-            {
-                continue;
-            }
-            else
-            {
-                pt_w(0) = (u - camData_.cx) * depth / camData_.fx;
-                pt_w(1) = (v - camData_.cy) * depth / camData_.fy;
-                pt_w(2) = depth;
-                pt_w = camData_.R_C_2_W * pt_w + camData_.T_C_2_W;
-
-                pt.x = pt_w(0);
-                pt.y = pt_w(1);
-                pt.z = pt_w(2);
-
-                camData_.ptws_hit.points.push_back(pt);
-            }
-
-            // 在每次添加点到点云后，代码更新局部地图的边界，确保边界包含所有处理过的点
-            if (true)
-            {
-                local_map_boundary_max_(0) = std::max(local_map_boundary_max_(0), pt_w(0));
-                local_map_boundary_max_(1) = std::max(local_map_boundary_max_(1), pt_w(1));
-                local_map_boundary_max_(2) = std::max(local_map_boundary_max_(2), pt_w(2));
-
-                local_map_boundary_min_(0) = std::min(local_map_boundary_min_(0), pt_w(0));
-                local_map_boundary_min_(1) = std::min(local_map_boundary_min_(1), pt_w(1));
-                local_map_boundary_min_(2) = std::min(local_map_boundary_min_(2), pt_w(2));
-            }
-        }
-    }
 
     depth_need_update_ = true;
 }

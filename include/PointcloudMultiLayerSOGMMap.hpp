@@ -4,8 +4,8 @@
 //  Created by Yong Li on 2023/4/9.
 //
 
-#ifndef SOGMMap_hpp
-#define SOGMMap_hpp
+#ifndef PCSOGMMap_hpp
+#define PCSOGMMap_hpp
 
 #include <stdio.h>
 #include <iostream>
@@ -15,7 +15,6 @@
 #include <Eigen/Eigen>
 #include <opencv2/core/core.hpp>
 #include <opencv2/core/eigen.hpp>
-#include <opencv2/imgproc/imgproc.hpp>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl_conversions/pcl_conversions.h>
@@ -153,43 +152,38 @@ struct SubVoxelProjectionResult {
     VoxelProjectionStatus status;
 };
 
-// 修改后的深度统计结构体，使用比例而非绝对深度值
+// 返回一个包含统计结果的结构体，更清晰
 struct DepthPatchStats {
     bool has_valid_data = false;
-    int valid_pixels = 0;                    // 体素范围内的像素数量
     int total_pixels = 0;                    // 总像素数量
+    int valid_pixels = 0;                    // 体素范围内的像素数量
     double pixels_before_ratio = 0.0;        // 体素前方像素占总像素的比例
     double pixels_after_ratio = 0.0;         // 体素后方像素占总像素的比例
     double pixels_in_voxel_ratio = 0.0;      // 体素范围内像素占总像素的比例
-    double mean_depth = 0.0;                 // 平均深度（如果需要的话）
-    double std_dev = 0.0;                    // 标准差（如果需要的话）
+    double mean_depth = 0.0;                 // 平均深度
+    double std_dev = 0.0;                    // 标准差
 };
 
-// 简化的深度区域查询结构体
-struct DepthRegionQuery {
-    int pixels_before_voxel = 0;             // 体素前方的像素数量
-    int pixels_in_voxel = 0;                 // 体素范围内的像素数量  
-    int pixels_after_voxel = 0;              // 体素后方的像素数量
-    int total_pixels = 0;                    // 总像素数量
+// 深度图金字塔相关
+struct DepthPyramid {
+    std::vector<cv::Mat> depth_levels;          // 不同分辨率的深度图
+    std::vector<double> scale_factors;          // 每层的缩放因子
+    std::vector<std::pair<int,int>> level_sizes; // 每层的尺寸
+    int max_levels;                             // 金字塔层数
     
-    // 计算比例的便捷方法
-    double getBeforeRatio() const {
-        return total_pixels > 0 ? static_cast<double>(pixels_before_voxel) / total_pixels : 0.0;
-    }
+    DepthPyramid() : max_levels(4) {}
     
-    double getInVoxelRatio() const {
-        return total_pixels > 0 ? static_cast<double>(pixels_in_voxel) / total_pixels : 0.0;
-    }
-    
-    double getAfterRatio() const {
-        return total_pixels > 0 ? static_cast<double>(pixels_after_voxel) / total_pixels : 0.0;
+    void clear() {
+        depth_levels.clear();
+        scale_factors.clear();
+        level_sizes.clear();
     }
 };
 
 static const int NUM_BLOCK_MUTEXES = 32; // 块互斥锁数量
 static int file_sequence_number = 0; // 文件序列号，用于文件命名
 
-class SOGMMap
+class PCSOGMMap
 {
 private:
     // 存储不同层级体素的数据结构
@@ -262,7 +256,10 @@ private:
     double consistency_factor_;
 
     // 添加相机内参作为成员变量
-    double fx_, fy_, cx_, cy_;
+    // <<-- NEW: 添加球面投影参数 -->>
+    double fov_theta_min_rad_, fov_theta_max_rad_; // 水平FOV范围 (弧度)
+    double fov_phi_min_rad_, fov_phi_max_rad_;     // 垂直FOV范围 (弧度)
+
     int depth_width_, depth_height_;
     double k_depth_scaling_factor_;
     double inv_depth_scaling_factor_;
@@ -293,53 +290,31 @@ private:
     cv::Mat depth_squared_integral_; // 深度值平方的积分图像
     cv::Mat depth_valid_count_;    // 有效像素计数的积分图像
     bool integral_images_ready_ = false; // 标记积分图像是否已准备好
+    
+    // 遮挡和自由判断的阈值
+    double occlusion_ratio_threshold_ = 0.95;  // 遮挡判断阈值（95%）
+    double free_ratio_threshold_ = 0.95;       // 自由判断阈值（95%）
+
+    DepthPyramid depth_pyramid_;
+    bool pyramid_ready_ = false;
+
+    // 金字塔相关的阈值
+    int pyramid_area_threshold_[4] = {64, 256, 1024, 4096}; // 每层的投影面积阈值
+
+    // 金字塔相关函数
+    void buildDepthPyramid(const cv::Mat& depth_image);
+    int selectPyramidLevel(int projection_area) const;
+    DepthPatchStats getDepthPatchStatsFromPyramid(int level,
+        int min_u, int max_u, int min_v, int max_v,
+        double voxel_z_min, double voxel_z_max);
+    void poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height);
+    
      // 预计算积分图像函数
     void precomputeDepthIntegralImage(const cv::Mat &depth_image);
     // 使用积分图像的深度统计函数
     DepthPatchStats getDepthPatchStatsFromIntegral(const cv::Mat &depth_image,
         int min_u, int max_u, int min_v, int max_v, 
         double voxel_z_min, double voxel_z_max);
-
-    // 深度分箱积分图相关 - 新版本
-    bool depth_binning_enabled_ = false;
-    int num_depth_bins_ = 64;
-    std::string depth_binning_strategy_ = "Logarithmic";
-    double binning_min_depth_ = 0.1;
-    double binning_max_depth_ = 20.0;
-    
-    // 遮挡和自由判断的阈值
-    double occlusion_ratio_threshold_ = 0.95;  // 遮挡判断阈值（95%）
-    double free_ratio_threshold_ = 0.95;       // 自由判断阈值（95%）
-    
-    // 对数分箱参数
-    double log_depth_base_ = 1.1;  // 对数底数
-    std::vector<double> bin_boundaries_;  // 分箱边界
-    
-    // 累积分箱积分图 - 每个分箱存储从最小深度到当前深度的累积像素数
-    std::vector<cv::Mat> cumulative_binned_integral_images_;
-    cv::Mat total_valid_integral_;  // 所有有效像素的积分图
-    bool log_binned_images_ready_ = false;
-    
-    // 有效分箱范围（优化查询性能）
-    int active_min_bin_ = 0;
-    int active_max_bin_ = 0;
-    
-    // 深度分箱积分图预计算 - 新版本
-    void precomputeLogBinnedIntegralImages(const cv::Mat& depth_image);
-    
-    // 深度值到分箱索引的转换
-    int depthToBinIndex(double depth) const;
-    
-    // 初始化分箱边界
-    void initializeBinBoundaries();
-    
-    // 快速查询体素前后的像素分布情况 - 新版本
-    DepthRegionQuery queryVoxelDepthRegions(const cv::Rect& roi, float voxel_z_min, float voxel_z_max) const;
-    
-    // 传统方法的回退版本
-    DepthRegionQuery queryVoxelDepthRegionsFallback(const cv::Mat &depth_image,
-                                                   int min_u, int max_u, int min_v, int max_v,
-                                                   double voxel_z_min, double voxel_z_max) const;
 
     // 多线程处理相关
     int num_projection_threads_;  // 投影使用的线程数
@@ -369,15 +344,7 @@ private:
                                   double& min_elevation, double& max_elevation);
     
     // 极角到像素坐标的转换
-    void polarToPixel(double azimuth, double elevation, int& u, int& v);
-    // 将此新函数添加到 src/MultiLayerSOGMMap.cpp 中
-    bool getDepthInterval(const cv::Mat &depth_image,
-                               int min_u, int max_u, int min_v, int max_v,
-                               double voxel_z_min, double voxel_z_max,
-                               double& sensor_z_min, double& sensor_z_max,
-                               int& valid_pixels,
-                               int& total_pixels,
-                               double height);
+    void polarToPixel(double azimuth, double elevation, int& u, int& v) const;
     DepthPatchStats getDepthPatchStats(const cv::Mat &depth_image,
                                             int min_u, int max_u, int min_v, int max_v,
                                             double voxel_z_min, double voxel_z_max);
@@ -407,26 +374,30 @@ private:
                                                double resolution,
                                                double valid_ratio,
                                                double depth_threshold);
-    double getAdaptiveValidRatio(double distance, LayerType layer) const;
     double getAdaptiveValidRatio(double distance, double normalized_std_dev) const;
     
     // 辅助函数
     bool createDirectoryIfNotExists(const std::string& path);
+    // 内联函数：从像素坐标和深度计算世界坐标
+    inline Eigen::Vector3d pixelToWorld(int u, int v, double depth, 
+                                       const Eigen::Matrix3d &R_C_2_W,
+                                       const Eigen::Vector3d &T_C_2_W) const;
 public:
-    SOGMMap();
-    ~SOGMMap();
+    PCSOGMMap();
+    ~PCSOGMMap();
 
     void init(std::string filename);
     
-    // 设置相机参数
-    void setCameraParameters(double fx, double fy, double cx, double cy, 
-                            int depth_width, int depth_height,
-                            double k_depth_scaling_factor = 1000.0,
-                            double depth_maxdist = 100.0,
-                            double depth_mindist = 0.1,
-                            int skip_pixel = 1,
-                            Eigen::Matrix3d R_C_2_B = Eigen::Matrix3d::Identity(),
-                            Eigen::Vector3d T_C_2_B = Eigen::Vector3d::Zero());
+    // <<-- MODIFIED: setCameraParameters 函数签名更新 -->>
+    void setCameraParameters(const std::vector<double>& fov_theta_range_deg,
+                             const std::vector<double>& fov_phi_range_deg,
+                             int depth_width, int depth_height,
+                             double k_depth_scaling_factor = 1000.0,
+                             double depth_maxdist = 100.0,
+                             double depth_mindist = 0.1,
+                             int skip_pixel = 1,
+                             const Eigen::Matrix3d& R_C_2_B = Eigen::Matrix3d::Identity(),
+                             const Eigen::Vector3d& T_C_2_B = Eigen::Vector3d::Zero());
 
     void update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
         const cv::Mat &depth_image, const Eigen::Matrix3d &R_C_2_W,
@@ -453,6 +424,16 @@ public:
 
     // 新增：获取局部地图中所有被占据的、多分辨率栅格的状态
     void getLocalMapState(std::vector<multilayer::VoxelGridMsg>& occupied_cells) const;
+
+    // 新增：统一的深度图处理方法，一次遍历完成所有预处理
+    void processDepthImageOnce(const cv::Mat &depth_image, 
+                              const Eigen::Matrix3d &R_C_2_W,
+                              const Eigen::Vector3d &T_C_2_W,
+                              pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr,
+                              pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
+                              Eigen::Vector3d &local_map_boundary_min,
+                              Eigen::Vector3d &local_map_boundary_max,
+                              const int depth_filter_margin);
 
     // 多分辨接口函数
     const std::vector<LayerVoxel>& getNewOccupiedLayerVoxels() const;
@@ -508,7 +489,7 @@ public:
 
     void clearMap();
 
-    typedef std::shared_ptr<SOGMMap> Ptr;
+    typedef std::shared_ptr<PCSOGMMap> Ptr;
 };
 
 #endif

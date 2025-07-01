@@ -18,7 +18,8 @@
 #include <sensor_msgs/Image.h>
 #include <visualization_msgs/Marker.h>
 #include <sensor_msgs/PointCloud2.h>
-#include "MultiLayerSOGMMap.hpp"
+#include "PointcloudMultiLayerSOGMMap.hpp"
+#include "converter.hpp" // <<-- 1. 引入球面投影转换器
 
 #include <multilayer/VoxelGridMsg.h>
 #include <multilayer/VoxelGridMsgArray.h>
@@ -26,7 +27,9 @@
 // 相机的内参、位姿信息、深度图像和点云数据
 struct cameraData
 {
-    /* depth image process */
+    /* * 注意: 随着投影模型切换为球面投影，原有的针孔相机参数(cx, cy, fx, fy, width, height)
+     * 已被弃用。它们在此处保留是为了避免对系统其他部分产生编译错误，但它们不再被计算或用于此节点的投影。
+     */
     double cx, cy, fx, fy;
     int depth_width, depth_heigth;
 
@@ -38,159 +41,118 @@ struct cameraData
     Eigen::Vector3d camera_pos;
     Eigen::Quaterniond camera_q;
 
-    Eigen::Matrix3d R_C_2_W, R_C_2_B;
-    Eigen::Vector3d T_C_2_B, T_C_2_W;
+    // 从相机坐标系到机体坐标系的变换
+    Eigen::Matrix3d R_C_2_B;
+    Eigen::Vector3d T_C_2_B;
 
-    // 点云位姿变换（直接从里程计获取，用于点云变换）
-    Eigen::Matrix3d R_PC_2_W;  // 点云到世界坐标系的旋转矩阵
-    Eigen::Vector3d T_PC_2_W;  // 点云到世界坐标系的平移向量
-    Eigen::Quaterniond pointcloud_q;  // 点云的四元数
+    // 相机坐标系在世界坐标系下的位姿
+    Eigen::Matrix3d R_C_2_W;
+    Eigen::Vector3d T_C_2_W;
 
-    cv::Mat depth_image;
+    // 点云坐标系在世界坐标系下的位姿 (通常与机体坐标系相同)
+    Eigen::Matrix3d R_PC_2_W;
+    Eigen::Vector3d T_PC_2_W;
+    Eigen::Quaterniond pointcloud_q;
+
+    cv::Mat depth_image; // <<-- 现在是球面投影深度图
     pcl::PointCloud<pcl::PointXYZ> ptws_hit, ptws_miss;
 };
 
 cameraData camData_;
 
-SOGMMap map_;
+PCSOGMMap map_;
+PointCloudToDepthMap g_pointcloud_converter; // <<-- 2. 创建转换器的全局实例
 
 std::string frame_id_;
 std::string child_frame_id_;
 
-// ROS定时器，用于定期触发某些操作，例如更新地图
 ros::Timer map_update_timer_;
-// ROS定时器，用于定期发布局部地图状态
 ros::Timer map_vis_timer_;
-std::mutex map_mutex_;        // <<-- 用于保护共享对象 map_ 的互斥锁
+std::mutex map_mutex_;
 
-// 修改同步策略为两个话题的同步：点云和里程计
 typedef message_filters::sync_policies::ApproximateTime<sensor_msgs::PointCloud2, nav_msgs::Odometry> SyncPolicyPointCloudOdom;
 typedef std::shared_ptr<message_filters::Synchronizer<SyncPolicyPointCloudOdom>> SynchronizerPointCloudOdom;
 SynchronizerPointCloudOdom sync_pointcloud_odom_;
-// 两个智能指针，分别指向点云和里程计数据的订阅者
 std::shared_ptr<message_filters::Subscriber<sensor_msgs::PointCloud2>> pointcloud_sub_;
 std::shared_ptr<message_filters::Subscriber<nav_msgs::Odometry>> odom_sub_;
 
-// for visualization
-// 发布滑动窗口大小
-ros::Publisher slide_global_map_range_pub_, local_update_range_pub_; // the sliding window size
-
-// 多分辨率占据和空闲区域
-// ros::Publisher multi_res_occ_pub_, multi_res_free_pub_;
-// 新增的Publisher，用于发布局部地图的完整状态
-ros::Publisher local_map_state_pub_; 
-
-// 可选的深度图发布器，用于调试
+ros::Publisher slide_global_map_range_pub_, local_update_range_pub_;
+ros::Publisher local_map_state_pub_;
 ros::Publisher generated_depth_pub_;
 
 bool depth_need_update_;
 Eigen::Vector3d local_map_boundary_min_, local_map_boundary_max_;
 
 // visualization
-// 局部更新范围的可视化标记
 void publishLocalUpdateRange()
 {
     Eigen::Vector3d map_min_pos, map_max_pos, cube_pos, cube_scale;
     visualization_msgs::Marker mk;
-
-    // 局部地图边界的最小和最大位置
     map_min_pos = local_map_boundary_min_;
     map_max_pos = local_map_boundary_max_;
-
-    // 计算立方体的中心位置和大小
-    // cube_pos 被计算为 map_min_pos 和 map_max_pos 的中点
-    // cube_scale 则是这两个位置的差值，表示立方体的尺寸
     cube_pos = 0.5 * (map_min_pos + map_max_pos);
     cube_scale = map_max_pos - map_min_pos;
-
     mk.header.frame_id = frame_id_;
     mk.header.stamp = ros::Time::now();
     mk.type = visualization_msgs::Marker::CUBE;
     mk.action = visualization_msgs::Marker::ADD;
     mk.id = 0;
-
     mk.pose.position.x = cube_pos(0);
     mk.pose.position.y = cube_pos(1);
     mk.pose.position.z = cube_pos(2);
-
     mk.scale.x = cube_scale(0);
     mk.scale.y = cube_scale(1);
     mk.scale.z = cube_scale(2);
-
     mk.color.a = 0.2;
     mk.color.r = 1.0;
     mk.color.g = 1.0;
     mk.color.b = 0.0;
-
     mk.pose.orientation.w = 1.0;
     mk.pose.orientation.x = 0.0;
     mk.pose.orientation.y = 0.0;
     mk.pose.orientation.z = 0.0;
-    
-    // mk是一个visualization_msgs::Marker类型的消息，表示一个局部范围的立方体
-    // 下面的代码将这个消息发布到 local_update_range_pub_ 话题上
     local_update_range_pub_.publish(mk);
 }
 
-// 发布一个表示全局网格地图范围的可视化标记
 void publishSlideGlobalGridMapRange()
 {
     Eigen::Vector3d map_min_pos, map_max_pos, cube_pos, cube_scale;
     visualization_msgs::Marker mk;
-
     map_.blockIdxToWorld(map_.getOrigin(), map_min_pos);
     map_.blockIdxToWorld(map_.getOrigin() + map_.getNum3dim(), map_max_pos);
-    // map_min_pos = local_map_boundary_min_;
-    // map_max_pos = local_map_boundary_max_;
-
     cube_pos = 0.5 * (map_min_pos + map_max_pos);
     cube_scale = map_max_pos - map_min_pos;
-
     mk.header.frame_id = frame_id_;
     mk.header.stamp = ros::Time::now();
     mk.type = visualization_msgs::Marker::CUBE;
     mk.action = visualization_msgs::Marker::ADD;
     mk.id = 0;
-
     mk.pose.position.x = cube_pos(0);
     mk.pose.position.y = cube_pos(1);
     mk.pose.position.z = cube_pos(2);
-
     mk.scale.x = cube_scale(0);
     mk.scale.y = cube_scale(1);
     mk.scale.z = cube_scale(2);
-
     mk.color.a = 0.2;
     mk.color.r = 1.0;
     mk.color.g = 0.0;
     mk.color.b = 0.0;
-
     mk.pose.orientation.w = 1.0;
     mk.pose.orientation.x = 0.0;
     mk.pose.orientation.y = 0.0;
     mk.pose.orientation.z = 0.0;
-
-    // 发布滑动窗口范围的可视化标记
     slide_global_map_range_pub_.publish(mk);
 }
 
-// 发布全局占据地图的点云数据
 void publishSlideGlobalOccMap()
 {
     pcl::PointXYZ pt;
     pcl::PointCloud<pcl::PointXYZ> cloud;
-
     Eigen::Vector3d pos;
     int index;
-
-    // 原点和滑动窗口距离原点最远的对角点
     Eigen::Vector3i min_cut, max_cut;
     min_cut = map_.getOrigin();
     max_cut = map_.getOrigin() + map_.getNum3dim();
-
-    // 遍历整个滑动窗口范围内的体素
-    // 将每个体素的体素坐标转换为索引，然后检查该体素是否被占据
-    // 如果该体素被占据，则将索引转换为世界坐标，添加到点云数据中
     for (int x = min_cut(0); x <= max_cut(0); ++x)
         for (int y = min_cut(1); y <= max_cut(1); ++y)
             for (int z = min_cut(2); z <= max_cut(2); ++z)
@@ -198,89 +160,25 @@ void publishSlideGlobalOccMap()
                 map_.blockIdxToLocalLinear(Eigen::Vector3i(x, y, z), index);
                 if (!map_.isOccupied(index))
                     continue;
-
                 Eigen::Vector3i blockIdx = map_.linearToBlockIdx(index);
                 map_.blockIdxToWorld(blockIdx, pos);
-
                 pt.x = pos(0);
                 pt.y = pos(1);
                 pt.z = pos(2);
                 cloud.points.push_back(pt);
             }
-
     cloud.width = cloud.points.size();
     cloud.height = 1;
     cloud.is_dense = true;
     cloud.header.frame_id = frame_id_;
-
     sensor_msgs::PointCloud2 cloud_msg;
     pcl::toROSMsg(cloud, cloud_msg);
 }
 
-/**
- * @brief 将点云转换为深度图
- * @param cloud_pcl 输入的PCL点云
- * @param R_C_2_W 相机到世界坐标系的旋转矩阵
- * @param T_C_2_W 相机到世界坐标系的平移向量
- * @return 生成的深度图
- */
-cv::Mat convertPointCloudToDepthImage(const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud_pcl,
-                                      const Eigen::Matrix3d& R_C_2_W,
-                                      const Eigen::Vector3d& T_C_2_W)
-{
-    // 初始化深度图
-    cv::Mat depth_image = cv::Mat::zeros(camData_.depth_heigth, camData_.depth_width, CV_32FC1);
-    
-    // 处理点云中的每个点
-    for (const auto& point : cloud_pcl->points)
-    {
-        // 检查点是否有效（非NaN）
-        if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z))
-            continue;
-        
-        // 将点从激光雷达坐标系转换到相机坐标系
-        Eigen::Vector3d pt_camera(-point.y, -point.z, point.x);
-        
-        // 过滤相机后方的点
-        if (pt_camera.z() <= 0)
-            continue;
-        
-        // 计算距离并过滤超出范围的点
-        double distance = pt_camera.norm();
-        if (distance < camData_.depth_mindist || distance > camData_.depth_maxdist)
-            continue;
-        
-        // 使用针孔相机模型投影到像素坐标
-        double u = camData_.fx * (pt_camera.x() / pt_camera.z()) + camData_.cx;
-        double v = camData_.fy * (pt_camera.y() / pt_camera.z()) + camData_.cy;
-        
-        // 转换为整数像素坐标
-        int u_int = static_cast<int>(std::round(u));
-        int v_int = static_cast<int>(std::round(v));
-        
-        // 检查是否在图像范围内
-        if (u_int >= 0 && u_int < camData_.depth_width && v_int >= 0 && v_int < camData_.depth_heigth)
-        {
-            // 获取当前像素的深度值
-            float& current_depth = depth_image.at<float>(v_int, u_int);
-            
-            // 如果当前像素没有深度值，或者新的深度值更近，则更新
-            if (current_depth == 0.0f || pt_camera.z() < current_depth)
-            {
-                current_depth = static_cast<float>(pt_camera.z());
-            }
-        }
-    }
-    
-    // 转换为16位无符号整型（与原始深度图格式匹配）
-    cv::Mat depth_image_16u;
-    depth_image.convertTo(depth_image_16u, CV_16UC1, camData_.k_depth_scaling_factor);
-    
-    return depth_image_16u;
-}
+// <<-- 3. 移除旧的 `convertPointCloudToDepthImage` 函数
 
 /**
- * @brief 点云和里程计数据的回调函数
+ * @brief 点云和里程计数据的回调函数 (已更新)
  * @param cloud_msg 点云数据
  * @param odom 里程计数据
  */
@@ -292,20 +190,19 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
     camData_.camera_pos(1) = odom->pose.pose.position.y;
     camData_.camera_pos(2) = odom->pose.pose.position.z;
 
-    // 相机位姿变换（保持原有逻辑，用于深度图处理）
+    // 计算相机/传感器在世界坐标系下的位姿
     camData_.camera_q = Eigen::Quaterniond(odom->pose.pose.orientation.w, odom->pose.pose.orientation.x,
                                            odom->pose.pose.orientation.y, odom->pose.pose.orientation.z);
-    // 相机变换依然乘以R_C_2_B
     camData_.R_C_2_W = camData_.camera_q.toRotationMatrix() * camData_.R_C_2_B;
     camData_.T_C_2_W = camData_.camera_pos + camData_.camera_q.toRotationMatrix() * camData_.T_C_2_B;
 
-    // 点云位姿变换（直接使用里程计数据，不乘R_C_2_B）
+    // 计算点云在世界坐标系下的位姿变换
     camData_.pointcloud_q = Eigen::Quaterniond(odom->pose.pose.orientation.w, odom->pose.pose.orientation.x,
                                               odom->pose.pose.orientation.y, odom->pose.pose.orientation.z);
     camData_.R_PC_2_W = camData_.pointcloud_q.toRotationMatrix();
     camData_.T_PC_2_W = camData_.camera_pos;
 
-    // 发布相机的位姿信息（使用相机变换）
+    // 发布TF
     static tf::TransformBroadcaster br;
     Eigen::Quaterniond eq(camData_.R_C_2_W);
     br.sendTransform(tf::StampedTransform(tf::Transform(
@@ -313,86 +210,71 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
                                               tf::Vector3(camData_.T_C_2_W(0), camData_.T_C_2_W(1), camData_.T_C_2_W(2))),
                                           odom->header.stamp, frame_id_, child_frame_id_));
 
-    // 清空之前的点云数据
+    // 清空历史数据
     camData_.ptws_hit.clear();
     camData_.ptws_miss.clear();
 
-    // 将ROS点云消息转换为PCL点云
+    // 将ROS消息转换为PCL点云
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_pcl(new pcl::PointCloud<pcl::PointXYZ>);
     pcl::fromROSMsg(*cloud_msg, *cloud_pcl);
 
-    // 从点云生成深度图
-    camData_.depth_image = convertPointCloudToDepthImage(cloud_pcl, camData_.R_C_2_W, camData_.T_C_2_W);
+    // --- 核心逻辑替换: 使用球面投影生成深度图 ---
+    // 调用转换器，输入传感器坐标系下的点云，输出球面投影深度图 (CV_32FC1)
+    cv::Mat depth_map_32f = g_pointcloud_converter.update(*cloud_pcl);
 
-    // 发布生成的深度图（用于调试）
+    // 为了兼容地图更新模块，将深度图转换为16位格式
+    // depth_map_32f.convertTo(camData_.depth_image, CV_16UC1, camData_.k_depth_scaling_factor);
+    depth_map_32f.copyTo(camData_.depth_image);
+    // --- 核心逻辑替换结束 ---
+
+    // 发布生成的深度图用于调试
     if (generated_depth_pub_.getNumSubscribers() > 0)
     {
-        cv::Mat depth_image_32f;
-        camData_.depth_image.convertTo(depth_image_32f, CV_32FC1, 1.0 / camData_.k_depth_scaling_factor);
-        
-        sensor_msgs::Image depth_msg;
-        cv_bridge::CvImage cv_bridge_image;
-        cv_bridge_image.header.stamp = odom->header.stamp;
-        cv_bridge_image.header.frame_id = frame_id_;
-        cv_bridge_image.encoding = sensor_msgs::image_encodings::TYPE_32FC1;
-        cv_bridge_image.image = depth_image_32f;
-        cv_bridge_image.toImageMsg(depth_msg);
+        sensor_msgs::Image::Ptr depth_msg = cv_bridge::CvImage(
+            cloud_msg->header, sensor_msgs::image_encodings::TYPE_32FC1, depth_map_32f
+        ).toImageMsg();
         generated_depth_pub_.publish(depth_msg);
     }
 
     // 初始化局部地图边界
-    if (true)
-    {
-        local_map_boundary_max_ = camData_.camera_pos;
-        local_map_boundary_min_ = camData_.camera_pos;
-    }
+    local_map_boundary_max_ = camData_.camera_pos;
+    local_map_boundary_min_ = camData_.camera_pos;
 
-    // 处理点云数据，使用点云专用的变换
+    // 处理点云数据，生成世界坐标系下的击中点
     for (const auto& point : cloud_pcl->points)
     {
-        // 检查点是否有效（非NaN）
         if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z))
             continue;
 
-        // 计算点到相机的距离
         Eigen::Vector3d pt_c(point.x, point.y, point.z);
         double distance = pt_c.norm();
 
-        // 只处理距离在有效范围内的点
         if (distance >= camData_.depth_mindist && distance <= camData_.depth_maxdist)
         {
-            // 使用点云专用变换到世界坐标系
             Eigen::Vector3d pt_w = camData_.R_PC_2_W * pt_c + camData_.T_PC_2_W;
-
-            pcl::PointXYZ hit_pt;
-            hit_pt.x = pt_w(0);
-            hit_pt.y = pt_w(1);
-            hit_pt.z = pt_w(2);
-            camData_.ptws_hit.points.push_back(hit_pt);
+            camData_.ptws_hit.points.emplace_back(pt_w(0), pt_w(1), pt_w(2));
 
             // 更新局部地图边界
-            if (true)
-            {
-                local_map_boundary_max_(0) = std::max(local_map_boundary_max_(0), pt_w(0));
-                local_map_boundary_max_(1) = std::max(local_map_boundary_max_(1), pt_w(1));
-                local_map_boundary_max_(2) = std::max(local_map_boundary_max_(2), pt_w(2));
-
-                local_map_boundary_min_(0) = std::min(local_map_boundary_min_(0), pt_w(0));
-                local_map_boundary_min_(1) = std::min(local_map_boundary_min_(1), pt_w(1));
-                local_map_boundary_min_(2) = std::min(local_map_boundary_min_(2), pt_w(2));
-            }
+            local_map_boundary_max_(0) = std::max(local_map_boundary_max_(0), pt_w(0));
+            local_map_boundary_max_(1) = std::max(local_map_boundary_max_(1), pt_w(1));
+            local_map_boundary_max_(2) = std::max(local_map_boundary_max_(2), pt_w(2));
+            local_map_boundary_min_(0) = std::min(local_map_boundary_min_(0), pt_w(0));
+            local_map_boundary_min_(1) = std::min(local_map_boundary_min_(1), pt_w(1));
+            local_map_boundary_min_(2) = std::min(local_map_boundary_min_(2), pt_w(2));
+        }
+        else
+        {
+            // 如果点不在有效范围内，则将其添加到未击中点云中
+            Eigen::Vector3d pt_w = camData_.R_PC_2_W * pt_c + camData_.T_PC_2_W;
+            camData_.ptws_miss.points.emplace_back(pt_w(0), pt_w(1), pt_w(2));
         }
     }
 
     depth_need_update_ = true;
 }
 
-// 回调函数，用于更新地图数据并发布相关的可视化信息
-// 该函数通过 ROS 定时器事件触发
 void updateMapCallback(const ros::TimerEvent &)
 {
-    // update_num 用于记录更新次数
-    // occ_all_t 和 occ_max_t 分别用于记录总的占据时间和最大占据时间
     static int update_num = 0;
     static double occ_all_t = 0;
     static double occ_max_t = 0;
@@ -400,28 +282,24 @@ void updateMapCallback(const ros::TimerEvent &)
     if (depth_need_update_ != true)
         return;
 
-    ros::Time t1, t2, t3, t4;
-    t1 = ros::Time::now();
+    ros::Time t1 = ros::Time::now();
     {
-        // 在访问共享的 map_ 对象前加锁
         std::lock_guard<std::mutex> lock(map_mutex_);
+        // 注意：map_.update 接收的是新的球面深度图
         map_.update(&camData_.ptws_hit, &camData_.ptws_miss, camData_.depth_image, camData_.R_C_2_W, camData_.T_C_2_W, camData_.camera_pos);
     }
-
-    t2 = ros::Time::now();
+    ros::Time t2 = ros::Time::now();
     
-    // 更新 local_map_boundary_min_ 和 local_map_boundary_max_
-    // 将它们设置为相机位置
     local_map_boundary_min_ = camData_.camera_pos;
     local_map_boundary_max_ = camData_.camera_pos;
 
-    publishLocalUpdateRange(); // 发布局部更新范围
-    publishSlideGlobalGridMapRange(); // 发布全局网格地图范围
+    publishLocalUpdateRange();
+    publishSlideGlobalGridMapRange();
 
     depth_need_update_ = false;
 
     update_num++;
-    occ_all_t = occ_all_t + (t2 - t1).toSec();
+    occ_all_t += (t2 - t1).toSec();
     if ((t2 - t1).toSec() > occ_max_t)
         occ_max_t = (t2 - t1).toSec();
 
@@ -430,157 +308,190 @@ void updateMapCallback(const ros::TimerEvent &)
         std::cout << "[Occupancy] "
                   << "max time: " << occ_max_t << ", average time: " << occ_all_t / update_num << ", time: " << (t2 - t1).toSec() << std::endl;
     }
-    // ROS_INFO_STREAM("update map done, update num: " << update_num);
 }
 
-// 低频回调：负责生成和发布完整的局部地图状态
 void visualizeMapCallback(const ros::TimerEvent &)
 {
-    // 只有当有节点订阅时才执行这个耗时操作
     if (local_map_state_pub_.getNumSubscribers() == 0)
         return;
-
     multilayer::VoxelGridMsgArray state_msg;
-    
-    ros::Time t1, t2;
-    t1 = ros::Time::now();
+    ros::Time t1 = ros::Time::now();
     {
-        // 在访问共享的 map_ 对象前加锁
         std::lock_guard<std::mutex> lock(map_mutex_);
-        
-        // 调用耗时的 getLocalMapState 来填充消息
         map_.getLocalMapState(state_msg.voxels);
-    } // 锁在这里被释放，锁的范围应尽可能小
-    t2 = ros::Time::now();
-
-    // 如果没有获取到任何占据单元，则不发布
+    }
+    ros::Time t2 = ros::Time::now();
     if (state_msg.voxels.empty())
         return;
-
-    // 填充消息头并发布
     state_msg.header.frame_id = frame_id_;
     state_msg.header.stamp = ros::Time::now();
     local_map_state_pub_.publish(state_msg);
-
-    // ROS_INFO_STREAM("Visualize map done, time: " << (t2 - t1).toSec());
 }
 
-
 /**
- * @brief 从 YAML 文件中设置激光雷达参数并计算对应的深度图参数。
- *
- * 该函数从指定的 YAML 文件中读取激光雷达参数，并使用这些参数计算对应的深度图参数。
- * 它期望 YAML 文件包含一个名为 "LiDAR" 的节点，该节点具有以下字段：
- * - fov_theta_range: 水平视场角范围 [min, max] (度)
- * - fov_phi_range: 垂直视场角范围 [min, max] (度)
- * - fov_depth: 最大探测距离 (米)
- * - sensor_res_hor: 水平分辨率 (度)
- * - sensor_res_vert: 垂直分辨率 (度)
- * - depth_mindist: 最小探测距离 (米)
- * - depth_filter_margin: 深度过滤的边距
- * - skip_pixel: 处理过程中跳过的像素数
- * - k_depth_scaling_factor: 深度值的缩放因子
- * - R_C_2_B: 从相机坐标系到机体坐标系的旋转矩阵
- * - T_C_2_B: 从相机坐标系到机体坐标系的平移向量
- *
- * @param filename 包含激光雷达参数的 YAML 文件的路径。
+ * @brief 从 YAML 文件加载参数以初始化球面投影转换器 (已重构)
+ * @param filename 包含激光雷达参数的 YAML 文件路径
  */
-void setCameraParam(std::string filename)
+void setLidarConverterParams(const std::string& filename)
 {
     cv::FileStorage fs(filename, cv::FileStorage::READ);
     if (!fs.isOpened())
     {
-        std::cerr << "**ERROR CAN NOT OPEN YAML FILE**" << std::endl;
+        std::cerr << "**ERROR CAN NOT OPEN YAML FILE: " << filename << " **" << std::endl;
+        ros::shutdown();
+        return;
     }
 
-    cv::FileNode yaml_node = fs["LiDAR"];
-    
-    // 读取激光雷达参数
-    cv::FileNode fov_theta_node = yaml_node["fov_theta_range"];
-    cv::FileNode fov_phi_node = yaml_node["fov_phi_range"];
-    
-    double fov_theta_min = (double)fov_theta_node[0];
-    double fov_theta_max = (double)fov_theta_node[1];
-    double fov_phi_min = (double)fov_phi_node[0];
-    double fov_phi_max = (double)fov_phi_node[1];
-    
-    double fov_depth = (double)yaml_node["fov_depth"];
-    double sensor_res_hor = (double)yaml_node["sensor_res_hor"];
-    double sensor_res_vert = (double)yaml_node["sensor_res_vert"];
-    
-    // 计算深度图尺寸（参考point2depth.py的计算方法）
-    camData_.depth_width = static_cast<int>((fov_theta_max - fov_theta_min) / sensor_res_hor) + 1;
-    camData_.depth_heigth = static_cast<int>((fov_phi_max - fov_phi_min) / sensor_res_vert) + 1;
-    
-    // 计算相机内参（参考point2depth.py的计算方法）
-    // 将视场角转换为弧度
-    double fov_h_rad = (fov_theta_max - fov_theta_min) * M_PI / 180.0;
-    double fov_v_rad = (fov_phi_max - fov_phi_min) * M_PI / 180.0;
-    
-    // 使用针孔相机模型计算焦距
-    camData_.fx = camData_.depth_width / (2.0 * tan(fov_h_rad / 2.0));
-    camData_.fy = camData_.depth_heigth / (2.0 * tan(fov_v_rad / 2.0));
-    
-    // 主点设置为图像中心
-    camData_.cx = (camData_.depth_width - 1) / 2.0;
-    camData_.cy = (camData_.depth_heigth - 1) / 2.0;
+    // 获取 LiDAR 节点
+    cv::FileNode lidar_node = fs["LiDAR"];
+    if (lidar_node.empty()) {
+        std::cerr << "**ERROR: LiDAR section not found in " << filename << " **" << std::endl;
+        ros::shutdown();
+        return;
+    }
 
+    // --- 读取参数以配置球面转换器 ---
+    std::vector<double> fov_theta_range_deg, fov_phi_range_deg, sensor_res_hor_deg, sensor_res_vert_deg;
+    double fov_depth;
+
+    // 使用 FileNode 读取参数
+    cv::FileNode fov_theta_node = lidar_node["fov_theta_range"];
+    cv::FileNode fov_phi_node = lidar_node["fov_phi_range"];
+    cv::FileNode sensor_res_hor_node = lidar_node["sensor_res_hor"];
+    cv::FileNode sensor_res_vert_node = lidar_node["sensor_res_vert"];
+    cv::FileNode fov_depth_node = lidar_node["fov_depth"];
+
+    // 读取 fov_theta_range
+    if (fov_theta_node.isSeq()) {
+        for (cv::FileNodeIterator it = fov_theta_node.begin(); it != fov_theta_node.end(); ++it) {
+            fov_theta_range_deg.push_back((double)*it);
+        }
+    } else {
+        std::cerr << "**ERROR: fov_theta_range should be a sequence**" << std::endl;
+        ros::shutdown();
+        return;
+    }
+
+    // 读取 fov_phi_range
+    if (fov_phi_node.isSeq()) {
+        for (cv::FileNodeIterator it = fov_phi_node.begin(); it != fov_phi_node.end(); ++it) {
+            fov_phi_range_deg.push_back((double)*it);
+        }
+    } else {
+        std::cerr << "**ERROR: fov_phi_range should be a sequence**" << std::endl;
+        ros::shutdown();
+        return;
+    }
+
+    // 读取 sensor_res_hor
+    if (sensor_res_hor_node.isSeq()) {
+        for (cv::FileNodeIterator it = sensor_res_hor_node.begin(); it != sensor_res_hor_node.end(); ++it) {
+            sensor_res_hor_deg.push_back((double)*it);
+        }
+    } else {
+        std::cerr << "**ERROR: sensor_res_hor should be a sequence**" << std::endl;
+        ros::shutdown();
+        return;
+    }
+
+    // 读取 sensor_res_vert
+    if (sensor_res_vert_node.isSeq()) {
+        for (cv::FileNodeIterator it = sensor_res_vert_node.begin(); it != sensor_res_vert_node.end(); ++it) {
+            sensor_res_vert_deg.push_back((double)*it);
+        }
+    } else {
+        std::cerr << "**ERROR: sensor_res_vert should be a sequence**" << std::endl;
+        ros::shutdown();
+        return;
+    }
+
+    // 读取 fov_depth (可能是数组，取第一个值)
+    if (fov_depth_node.isSeq()) {
+        fov_depth = (double)fov_depth_node[0];
+    } else if (fov_depth_node.isReal()) {
+        fov_depth = (double)fov_depth_node;
+    } else {
+        std::cerr << "**ERROR: fov_depth not found or invalid format**" << std::endl;
+        ros::shutdown();
+        return;
+    }
+
+    if (fov_theta_range_deg.empty() || fov_phi_range_deg.empty() || 
+        sensor_res_hor_deg.empty() || sensor_res_vert_deg.empty())
+    {
+        std::cerr << "**ERROR: LiDAR geometric parameters not found in " << filename << " **" << std::endl;
+        ros::shutdown();
+        return;
+    }
+    
+    // 初始化球面投影转换器
+    g_pointcloud_converter.init(fov_theta_range_deg, fov_phi_range_deg, 
+                               sensor_res_hor_deg, sensor_res_vert_deg, fov_depth);
+    std::cout << "[Converter INIT] Spherical projection converter initialized." << std::endl;
+
+    // --- 读取系统其余部分所需的参数 ---
+    camData_.depth_maxdist = fov_depth;
+    
     // 读取其他参数
-    camData_.k_depth_scaling_factor = (double)(yaml_node["k_depth_scaling_factor"]);
-    camData_.depth_maxdist = fov_depth;  // 使用激光雷达的最大探测距离
-    camData_.depth_mindist = (double)(yaml_node["depth_mindist"]);
-    camData_.depth_filter_margin = (double)(yaml_node["depth_filter_margin"]);
-    camData_.skip_pixel = (double)(yaml_node["skip_pixel"]);
+    cv::FileNode depth_mindist_node = lidar_node["depth_mindist"];
+    cv::FileNode k_depth_scaling_node = lidar_node["k_depth_scaling_factor"];
+    
+    if (!depth_mindist_node.empty()) {
+        camData_.depth_mindist = (double)depth_mindist_node;
+    } else {
+        camData_.depth_mindist = 0.5;  // 默认值
+    }
+    
+    if (!k_depth_scaling_node.empty()) {
+        camData_.k_depth_scaling_factor = (double)k_depth_scaling_node;
+    } else {
+        camData_.k_depth_scaling_factor = 1000.0;  // 默认值
+    }
 
-    std::cout << "[LiDAR INIT] 从 YAML 文件中读取激光雷达参数" << std::endl;
+    // 提供默认值以防配置文件中缺失
+    if (camData_.depth_mindist <= 0) camData_.depth_mindist = 0.5;
+    if (camData_.k_depth_scaling_factor <= 0) camData_.k_depth_scaling_factor = 1000.0;
 
-    cv::Mat rc2b, tc2b;
-    yaml_node["R_C_2_B"] >> rc2b;
-    yaml_node["T_C_2_B"] >> tc2b;
+    // 读取传感器到机体的变换矩阵
+    cv::FileNode R_C_2_B_node = lidar_node["R_C_2_B"];
+    cv::FileNode T_C_2_B_node = lidar_node["T_C_2_B"];
 
-    cv::cv2eigen(rc2b, camData_.R_C_2_B);
-    cv::cv2eigen(tc2b, camData_.T_C_2_B);
+    if (!R_C_2_B_node.empty() && !T_C_2_B_node.empty()) {
+        cv::Mat rc2b, tc2b;
+        R_C_2_B_node >> rc2b;
+        T_C_2_B_node >> tc2b;
+        
+        cv::cv2eigen(rc2b, camData_.R_C_2_B);
+        cv::cv2eigen(tc2b, camData_.T_C_2_B);
+    } else {
+        // 如果YAML中未提供，则假定传感器坐标系与机体坐标系重合
+        camData_.R_C_2_B.setIdentity();
+        camData_.T_C_2_B.setZero();
+        std::cout << "[WARN] R_C_2_B or T_C_2_B not found in YAML. Assuming identity transform." << std::endl;
+    }
 
-    std::cout << "[LiDAR INIT] 激光雷达参数初始化" << std::endl;
-    std::cout << "[LiDAR INIT] 水平视场角范围: [" << fov_theta_min << ", " << fov_theta_max << "] 度" << std::endl;
-    std::cout << "[LiDAR INIT] 垂直视场角范围: [" << fov_phi_min << ", " << fov_phi_max << "] 度" << std::endl;
-    std::cout << "[LiDAR INIT] 最大探测距离: " << fov_depth << " 米" << std::endl;
-    std::cout << "[LiDAR INIT] 水平分辨率: " << sensor_res_hor << " 度" << std::endl;
-    std::cout << "[LiDAR INIT] 垂直分辨率: " << sensor_res_vert << " 度" << std::endl;
-    std::cout << "[LiDAR INIT] 计算的深度图尺寸: " << camData_.depth_width << " x " << camData_.depth_heigth << std::endl;
-    std::cout << "[LiDAR INIT] 计算的相机内参:" << std::endl;
-    std::cout << "[LiDAR INIT] fx: " << camData_.fx << ", fy: " << camData_.fy << std::endl;
-    std::cout << "[LiDAR INIT] cx: " << camData_.cx << ", cy: " << camData_.cy << std::endl;
-    std::cout << "[LiDAR INIT] depth_maxdist: " << camData_.depth_maxdist << std::endl;
-    std::cout << "[LiDAR INIT] depth_mindist: " << camData_.depth_mindist << std::endl;
-    std::cout << "[LiDAR INIT] depth_filter_margin: " << camData_.depth_filter_margin << std::endl;
-    std::cout << "[LiDAR INIT] skip_pixel: " << camData_.skip_pixel << std::endl;
-    std::cout << "[LiDAR INIT] k_depth_scaling_factor: " << camData_.k_depth_scaling_factor << std::endl;
-    std::cout << "[LiDAR INIT] R_C_2_B: \n"
-              << camData_.R_C_2_B << std::endl;
-    std::cout << "[LiDAR INIT] T_C_2_B: " << camData_.T_C_2_B.transpose() << std::endl;
+    // 调用更新后的setCameraParameters函数
+    map_.setCameraParameters(
+        fov_theta_range_deg,      // 水平FOV范围
+        fov_phi_range_deg,        // 垂直FOV范围
+        g_pointcloud_converter.getDepthMapWidth(),   // 深度图宽度
+        g_pointcloud_converter.getDepthMapHeight(),  // 深度图高度
+        camData_.k_depth_scaling_factor,  // 深度缩放因子
+        camData_.depth_maxdist,   // 最大深度距离
+        camData_.depth_mindist,   // 最小深度距离
+        1,                        // 像素跳跃步长
+        camData_.R_C_2_B,        // 传感器到机体的旋转矩阵
+        camData_.T_C_2_B         // 传感器到机体的平移向量
+    );
+
+    std::cout << "[Param INIT] FOV theta: [" << fov_theta_range_deg[0] << ", " << fov_theta_range_deg[1] << "] deg" << std::endl;
+    std::cout << "[Param INIT] FOV phi: [" << fov_phi_range_deg[0] << ", " << fov_phi_range_deg[1] << "] deg" << std::endl;
+    std::cout << "[Param INIT] Resolution hor: " << sensor_res_hor_deg[0] << " deg, vert: " << sensor_res_vert_deg[0] << " deg" << std::endl;
+    std::cout << "[Param INIT] depth_mindist: " << camData_.depth_mindist << ", depth_maxdist: " << camData_.depth_maxdist << std::endl;
+
+    fs.release();
 }
 
-/**
- * @brief 主函数，初始化 ROS 节点并设置相关参数和回调函数。
- *
- * 该函数执行以下操作：
- * 1. 初始化 ROS 节点 "sogm_map"。
- * 2. 创建一个私有的 NodeHandle 对象，用于与 ROS 进行交互。
- * 3. 从参数服务器获取参数文件路径，并输出该路径。
- * 4. 调用 map_ 对象的 init 函数，使用参数文件进行初始化。
- * 5. 调用 setCameraParam 函数，从参数文件中设置相机参数。
- * 6. 创建一个 ROS 定时器，每隔 0.05 秒触发一次 updateMapCallback 回调函数。
- * 7. 创建深度图像和里程计数据的订阅者，并使用 ApproximateTime 同步策略进行同步。
- * 8. 注册深度图像和里程计数据的回调函数 depthOdomCallback。
- * 9. 创建发布者，用于发布局部更新范围、滑动窗口范围、新占据区域和新空闲区域的话题。
- * 10. 设置 depth_need_update_ 标志为 false。
- * 11. 调用 ros::spin() 进入 ROS 事件循环，等待回调函数的触发。
- *
- * @param argc 参数个数。
- * @param argv 参数数组。
- * @return int 返回值，0 表示程序正常退出。
- */
 int main(int argc, char **argv)
 {
     ros::init(argc, argv, "sogm_map");
@@ -590,42 +501,26 @@ int main(int argc, char **argv)
     node.param<std::string>("child_frame_id", child_frame_id_, "base_link");
 
     std::string filename;
-    node.param<std::string>("paramfile/path", filename, "./src/gridmap/config/sogm_map.yaml");
+    node.param<std::string>("paramfile/path", filename, "config.yaml");
     std::cout << "parameter file: " << filename << std::endl;
-
-    std::cout << "[SOGM Map] map initialized00" << std::endl;
-    map_.init(filename);
-    std::cout << "[SOGM Map] map initialized" << std::endl;
-    setCameraParam(filename);
     
-    map_.setCameraParameters(
-        camData_.fx, camData_.fy, camData_.cx, camData_.cy,
-        camData_.depth_width, camData_.depth_heigth,
-        camData_.k_depth_scaling_factor,
-        camData_.depth_maxdist,
-        camData_.depth_mindist,
-        camData_.skip_pixel,
-        camData_.R_C_2_B, camData_.T_C_2_B
-    );
+    map_.init(filename);
+    
+    // --- 参数初始化逻辑更新 ---
+    setLidarConverterParams(filename);
 
     map_update_timer_ = node.createTimer(ros::Duration(0.05), updateMapCallback);
     map_vis_timer_ = node.createTimer(ros::Duration(1.0), visualizeMapCallback);
-
-    // 修改订阅者为两个话题：点云和里程计
+    
     pointcloud_sub_.reset(new message_filters::Subscriber<sensor_msgs::PointCloud2>(node, "/pointcloud", 1));
     odom_sub_.reset(new message_filters::Subscriber<nav_msgs::Odometry>(node, "/odom", 1));
     sync_pointcloud_odom_.reset(new message_filters::Synchronizer<SyncPolicyPointCloudOdom>(
         SyncPolicyPointCloudOdom(200), *pointcloud_sub_, *odom_sub_));
     sync_pointcloud_odom_->registerCallback(boost::bind(pointCloudOdomCallback, _1, _2));
-
-    // 发布局部更新范围、滑动窗口范围、新占据区域和新空闲区域的话题
+    
     local_update_range_pub_ = node.advertise<visualization_msgs::Marker>("/map/range/local", 10);
     slide_global_map_range_pub_ = node.advertise<visualization_msgs::Marker>("/map/range/slide", 10);
-
-    // 添加新的发布器，用于发布局部地图状态
     local_map_state_pub_ = node.advertise<multilayer::VoxelGridMsgArray>("/map/local_state", 10);
-    
-    // 可选的深度图发布器，用于调试
     generated_depth_pub_ = node.advertise<sensor_msgs::Image>("/generated_depth", 10);
 
     depth_need_update_ = false;

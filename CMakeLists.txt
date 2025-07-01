@@ -69,9 +69,15 @@ link_directories(${PCL_LIBRARY_DIRS})
 add_library(multilayer_lib
   include/ObjectPool.hpp
   include/MultiLayerSOGMMap.hpp
+  include/PointcloudMultiLayerSOGMMap.hpp
   include/RayCast.hpp
+  include/converter.hpp
+  include/ros_converter.hpp
   src/MultiLayerSOGMMap.cpp
+  src/PointcloudMultiLayerSOGMMap.cpp
   src/RayCast.cpp
+  src/converter.cpp
+  src/ros_converter.cpp
 )
 
 target_include_directories(multilayer_lib
@@ -97,3 +103,6 @@ target_link_libraries(pointcloud_multilayer_node multilayer_lib)
 
 add_executable(local_map_visualizer_node test/local_map_visualizer_node.cpp)
 target_link_libraries(local_map_visualizer_node multilayer_lib)
+
+add_executable(converter_node test/converter_node.cpp)
+target_link_libraries(converter_node multilayer_lib)

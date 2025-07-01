@@ -164,6 +164,22 @@ struct DepthPatchStats {
     double std_dev = 0.0;                    // 标准差
 };
 
+// 深度图金字塔相关
+struct DepthPyramid {
+    std::vector<cv::Mat> depth_levels;          // 不同分辨率的深度图
+    std::vector<double> scale_factors;          // 每层的缩放因子
+    std::vector<std::pair<int,int>> level_sizes; // 每层的尺寸
+    int max_levels;                             // 金字塔层数
+    
+    DepthPyramid() : max_levels(4) {}
+    
+    void clear() {
+        depth_levels.clear();
+        scale_factors.clear();
+        level_sizes.clear();
+    }
+};
+
 static const int NUM_BLOCK_MUTEXES = 32; // 块互斥锁数量
 static int file_sequence_number = 0; // 文件序列号，用于文件命名
 
@@ -275,6 +291,20 @@ private:
     // 遮挡和自由判断的阈值
     double occlusion_ratio_threshold_ = 0.95;  // 遮挡判断阈值（95%）
     double free_ratio_threshold_ = 0.95;       // 自由判断阈值（95%）
+
+    DepthPyramid depth_pyramid_;
+    bool pyramid_ready_ = false;
+
+    // 金字塔相关的阈值
+    int pyramid_area_threshold_[4] = {64, 256, 1024, 4096}; // 每层的投影面积阈值
+
+    // 金字塔相关函数
+    void buildDepthPyramid(const cv::Mat& depth_image);
+    int selectPyramidLevel(int projection_area) const;
+    DepthPatchStats getDepthPatchStatsFromPyramid(int level,
+        int min_u, int max_u, int min_v, int max_v,
+        double voxel_z_min, double voxel_z_max);
+    void poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height);
     
      // 预计算积分图像函数
     void precomputeDepthIntegralImage(const cv::Mat &depth_image);
@@ -341,11 +371,14 @@ private:
                                                double resolution,
                                                double valid_ratio,
                                                double depth_threshold);
-    double getAdaptiveValidRatio(double distance, LayerType layer) const;
     double getAdaptiveValidRatio(double distance, double normalized_std_dev) const;
     
     // 辅助函数
     bool createDirectoryIfNotExists(const std::string& path);
+    // 内联函数：从像素坐标和深度计算世界坐标
+    inline Eigen::Vector3d pixelToWorld(int u, int v, double depth, 
+                                       const Eigen::Matrix3d &R_C_2_W,
+                                       const Eigen::Vector3d &T_C_2_W) const;
 public:
     SOGMMap();
     ~SOGMMap();
@@ -387,6 +420,17 @@ public:
 
     // 新增：获取局部地图中所有被占据的、多分辨率栅格的状态
     void getLocalMapState(std::vector<multilayer::VoxelGridMsg>& occupied_cells) const;
+
+    public:
+    // 新增：统一的深度图处理方法，一次遍历完成所有预处理
+    void processDepthImageOnce(const cv::Mat &depth_image, 
+                              const Eigen::Matrix3d &R_C_2_W,
+                              const Eigen::Vector3d &T_C_2_W,
+                              pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr,
+                              pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
+                              Eigen::Vector3d &local_map_boundary_min,
+                              Eigen::Vector3d &local_map_boundary_max,
+                              const int depth_filter_margin);
 
     // 多分辨接口函数
     const std::vector<LayerVoxel>& getNewOccupiedLayerVoxels() const;

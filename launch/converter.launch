@@ -1,0 +1,5 @@
+<launch>
+    <node pkg="multilayer" type="converter_node" name="pointcloud_to_depthmap_node" output="screen">
+        <rosparam file="$(find multilayer)/config/config.yaml" command="load" />
+    </node>
+</launch>
