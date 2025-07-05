@@ -71,9 +71,35 @@ void PCSOGMMap::init(std::string filename)
     consistency_factor_ = (double)(OccMap_node["consistency_factor"]);
     
     // 读取基于比例的性能优化参数
-    occlusion_ratio_threshold_ = (double)(OccMap_node["occlusion_ratio_threshold"], 0.95);
-    free_ratio_threshold_ = (double)(OccMap_node["free_ratio_threshold"], 0.95);
+    occlusion_ratio_threshold_ = (double)(OccMap_node["occlusion_ratio_threshold"]);
+    free_ratio_threshold_ = (double)(OccMap_node["free_ratio_threshold"]);
     
+    // 读取金字塔阈值参数
+    pyramid_area_threshold_[0] = (int)(OccMap_node["pyramid_area_threshold_level0"]);
+    pyramid_area_threshold_[1] = (int)(OccMap_node["pyramid_area_threshold_level1"]);
+    pyramid_area_threshold_[2] = (int)(OccMap_node["pyramid_area_threshold_level2"]);
+    pyramid_area_threshold_[3] = (int)(OccMap_node["pyramid_area_threshold_level3"]);
+    min_width_pixels_ = (int)(OccMap_node["min_width_pixels"]);  // 默认最小宽度像素数
+    min_height_pixels_ = (int)(OccMap_node["min_height_pixels"]); // 默认最小高度像素数
+
+    // 验证金字塔阈值参数的有效性
+    for (int i = 0; i < 4; ++i) {
+        if (pyramid_area_threshold_[i] <= 0) {
+            std::cout << "[PCSOGMMap] 警告: 金字塔阈值 level " << i << " 无效，使用默认值" << std::endl;
+            // 使用默认值
+            int default_thresholds[4] = {64, 256, 1024, 4096};
+            pyramid_area_threshold_[i] = default_thresholds[i];
+        }
+    }
+    
+    // 确保阈值按递增顺序排列
+    for (int i = 1; i < 4; ++i) {
+        if (pyramid_area_threshold_[i] <= pyramid_area_threshold_[i-1]) {
+            std::cout << "[PCSOGMMap] 警告: 金字塔阈值未按递增顺序排列，自动调整" << std::endl;
+            pyramid_area_threshold_[i] = pyramid_area_threshold_[i-1] * 2;
+        }
+    }
+
     // 计算各级分辨率和单位数量
     subvoxel_num_in_voxel_ = (1 << voxel_depth_);  // 2^voxel_depth
     subvoxel_num_in_voxel_square_ = subvoxel_num_in_voxel_ * subvoxel_num_in_voxel_;
@@ -95,13 +121,6 @@ void PCSOGMMap::init(std::string filename)
     block_res_ = voxel_res_ * voxel_num_in_block_;
     voxel_res_inv_ = 1.0 / voxel_res_;
     block_res_inv_ = 1.0 / block_res_;
-
-    sub_radius_ratio_ = (double)(OccMap_node["sub_radius_ratio"], 0.5);
-    voxel_radius_ratio_ = (double)(OccMap_node["voxel_radius_ratio"], 0.5);
-    block_radius_ratio_ = (double)(OccMap_node["block_radius_ratio"], 0.5);
-    sub_voxel_radius_ = sub_radius_ratio_ * sub_voxel_res_ * sqrt(3.0);
-    voxel_radius_ = voxel_radius_ratio_ * voxel_res_ * sqrt(3.0);
-    block_radius_ = block_radius_ratio_ * block_res_ * sqrt(3.0);
     
     // 读取地图尺寸参数
     double map_x = (double)(OccMap_node["map_x"]);
@@ -201,54 +220,107 @@ void PCSOGMMap::init(std::string filename)
     std::cout << "[PCSOGMMap] 子体素分辨率: " << sub_voxel_res_ << " m, 体素分辨率: " << voxel_res_ 
               << " m, 块分辨率: " << block_res_ << " m" << std::endl;
     std::cout << "[PCSOGMMap] 块数量: " << block_num_.transpose() << " 总块数: " << total_blocks << std::endl;
-    
+    std::cout << "[PCSOGMMap] 金字塔: " << pyramid_area_threshold_[0] << ", " 
+              << pyramid_area_threshold_[1] << ", " << pyramid_area_threshold_[2] << ", " 
+              << pyramid_area_threshold_[3] << std::endl;
+    std::cout << "[PCSOGMMap] 金字塔最小宽度像素数: " << min_width_pixels_ << ", 最小高度像素数: " << min_height_pixels_ << std::endl;
+    std::cout << "[PCSOGMMap] 比例参数: "
+              << " occlusion_ratio_threshold: " << occlusion_ratio_threshold_
+              << ", free_ratio_threshold: " << free_ratio_threshold_ << std::endl;
     fs.release();
 }
 
 void PCSOGMMap::setCameraParameters(const std::vector<double>& fov_theta_range_deg,
                                      const std::vector<double>& fov_phi_range_deg,
-                                     int depth_width, int depth_height,
+                                     const std::vector<double>& sensor_res_hor_deg,
+                                     const std::vector<double>& sensor_res_vert_deg,
                                      double k_depth_scaling_factor,
                                      double depth_maxdist,
-                                     double depth_mindist,
-                                     int skip_pixel,
-                                     const Eigen::Matrix3d& R_C_2_B,
-                                     const Eigen::Vector3d& T_C_2_B) {
+                                     double depth_mindist) {
     
     // === 球面投影参数设置 ===
-    if (fov_theta_range_deg.size() < 2 || fov_phi_range_deg.size() < 2) {
-        std::cerr << "[PCSOGMMap] ERROR: Invalid FOV range parameters" << std::endl;
+    if (fov_theta_range_deg.size() < 2 || fov_phi_range_deg.size() < 2 ||
+        sensor_res_hor_deg.size() != fov_theta_range_deg.size() - 1 ||
+        sensor_res_vert_deg.size() != fov_phi_range_deg.size() - 1) {
+        std::cerr << "[PCSOGMMap] ERROR: Invalid FOV range or resolution parameters" << std::endl;
         return;
     }
     
-    // 转换角度到弧度并设置水平FOV范围
-    fov_theta_min_rad_ = fov_theta_range_deg[0] * M_PI / 180.0;
-    fov_theta_max_rad_ = fov_theta_range_deg[fov_theta_range_deg.size()-1] * M_PI / 180.0;
+    // 存储角度范围和分辨率参数
+    std::vector<double> fov_theta_range_deg_;
+    std::vector<double> fov_phi_range_deg_;
+    std::vector<double> sensor_res_hor_deg_;
+    std::vector<double> sensor_res_vert_deg_;
+    fov_theta_range_deg_ = fov_theta_range_deg;
+    fov_phi_range_deg_ = fov_phi_range_deg;
+    sensor_res_hor_deg_ = sensor_res_hor_deg;
+    sensor_res_vert_deg_ = sensor_res_vert_deg;
     
-    // 转换角度到弧度并设置垂直FOV范围  
-    fov_phi_min_rad_ = fov_phi_range_deg[0] * M_PI / 180.0;
-    fov_phi_max_rad_ = fov_phi_range_deg[fov_phi_range_deg.size()-1] * M_PI / 180.0;
+    // 转换为弧度
+    fov_theta_range_rad_.clear();
+    fov_phi_range_rad_.clear();
+    sensor_res_hor_rad_.clear();
+    sensor_res_vert_rad_.clear();
+    
+    for (double deg : fov_theta_range_deg_) {
+        fov_theta_range_rad_.push_back(deg * M_PI / 180.0);
+    }
+    for (double deg : fov_phi_range_deg_) {
+        fov_phi_range_rad_.push_back(deg * M_PI / 180.0);
+    }
+    for (double deg : sensor_res_hor_deg_) {
+        sensor_res_hor_rad_.push_back(deg * M_PI / 180.0);
+    }
+    for (double deg : sensor_res_vert_deg_) {
+        sensor_res_vert_rad_.push_back(deg * M_PI / 180.0);
+    }
+    
+    // 设置FOV边界
+    fov_theta_min_rad_ = fov_theta_range_rad_.front();
+    fov_theta_max_rad_ = fov_theta_range_rad_.back();
+    fov_phi_min_rad_ = fov_phi_range_rad_.front();
+    fov_phi_max_rad_ = fov_phi_range_rad_.back();
+    
+    // 深度图尺寸
+    setupDepthMapSize();
     
     // === 深度图参数设置 ===
-    depth_width_ = depth_width;
-    depth_height_ = depth_height;
     k_depth_scaling_factor_ = k_depth_scaling_factor;
     inv_depth_scaling_factor_ = 1.0 / k_depth_scaling_factor_;
     depth_maxdist_ = depth_maxdist;
     depth_mindist_ = depth_mindist;
-    skip_pixel_ = skip_pixel;
-
-    // === 坐标变换参数设置 ===
-    R_C_2_B_ = R_C_2_B;
-    T_C_2_B_ = T_C_2_B;
     
     std::cout << "[PCSOGMMap] 球面投影参数设置完成:" << std::endl;
-    std::cout << "  水平FOV: [" << fov_theta_range_deg[0] << "°, " 
-              << fov_theta_range_deg[fov_theta_range_deg.size()-1] << "°]" << std::endl;
-    std::cout << "  垂直FOV: [" << fov_phi_range_deg[0] << "°, " 
-              << fov_phi_range_deg[fov_phi_range_deg.size()-1] << "°]" << std::endl;
+    std::cout << "  水平FOV: [" << fov_theta_range_deg_[0] << "°, " 
+              << fov_theta_range_deg_.back() << "°]" << std::endl;
+    std::cout << "  垂直FOV: [" << fov_phi_range_deg_[0] << "°, " 
+              << fov_phi_range_deg_.back() << "°]" << std::endl;
     std::cout << "  深度图尺寸: " << depth_width_ << "x" << depth_height_ << std::endl;
     std::cout << "  深度范围: [" << depth_mindist_ << "m, " << depth_maxdist_ << "m]" << std::endl;
+}
+
+void PCSOGMMap::setupDepthMapSize() {
+    depth_width_ = 0;
+    depth_height_ = 0;
+    polar_M_.clear();
+    polar_N_.clear();
+    
+    // 计算水平方向的像素数量
+    for (size_t i = 1; i < fov_theta_range_rad_.size(); i++) {
+        int len = ceil((fov_theta_range_rad_[i] - fov_theta_range_rad_[i - 1]) / sensor_res_hor_rad_[i - 1]);
+        polar_M_.push_back(len);
+        depth_width_ += len;
+    }
+    
+    // 计算垂直方向的像素数量
+    for (size_t i = 1; i < fov_phi_range_rad_.size(); i++) {
+        int len = ceil((fov_phi_range_rad_[i] - fov_phi_range_rad_[i - 1]) / sensor_res_vert_rad_[i - 1]);
+        polar_N_.push_back(len);
+        depth_height_ += len;
+    }
+    
+    std::cout << "[PCSOGMMap] Calculated depth map size: " << depth_width_ << " (width) x " 
+              << depth_height_ << " (height)" << std::endl;
 }
 
 void PCSOGMMap::update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
@@ -274,6 +346,20 @@ void PCSOGMMap::update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointC
             std::cout << "[PCSOGMMap] WARNING: Voxel pool usage is very high!" << std::endl;
         }
     }
+
+    // 打印深度图中心像素值用于调试
+    // if (depth_width_ > 0 && depth_height_ > 0) {
+    //     int center_u = depth_width_ / 2;
+    //     int center_v = depth_height_ / 2;
+        
+    //     if (center_u < depth_image.cols && center_v < depth_image.rows) {
+    //         float center_pixel_raw = depth_image.at<float>(center_v, center_u);
+    //         double center_pixel_depth = static_cast<double>(center_pixel_raw) * inv_depth_scaling_factor_;
+            
+    //         std::cout << "[PCSOGMMap DEBUG] Depth image center pixel (" << center_u << ", " << center_v << "): "
+    //                   << "raw=" << center_pixel_raw << ", depth=" << center_pixel_depth << "m" << std::endl;
+    //     }
+    // }
 
     slideMap(camera_pos);
     // ros::Time t1 = ros::Time::now();
@@ -878,42 +964,50 @@ VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
 
     // === 步骤 2: 球面投影中的距离区间计算 + 角度范围计算 ===
     double half_res = resolution / 2.0;
-    
-    // 初始化距离和角度范围
-    double voxel_dist_min = std::numeric_limits<double>::max();
-    double voxel_dist_max = std::numeric_limits<double>::lowest();
-    double min_azimuth = std::numeric_limits<double>::max();
-    double max_azimuth = std::numeric_limits<double>::lowest();
-    double min_elevation = std::numeric_limits<double>::max();
-    double max_elevation = std::numeric_limits<double>::lowest();
-    
-    bool any_vertex_in_front = false;
-    
-    // 一次遍历8个顶点，同时计算距离范围和角度范围
-    for (int i = 0; i < 8; ++i) {
-        Eigen::Vector3d vertex = voxel_center;
-        vertex.x() += (i & 1) ? half_res : -half_res;
-        vertex.y() += (i & 2) ? half_res : -half_res;
-        vertex.z() += (i & 4) ? half_res : -half_res;
-        
-        // 转换到相机坐标系
-        Eigen::Vector3d vertex_camera = R_W_2_C * vertex + T_W_2_C;
+    double distance = center_camera.norm();
+    double radius = half_res * sqrt(3.0); // 体素对角线长度的一半
+    // 计算体素的最小和最大距离（球面距离）
+    double voxel_dist_min = std::max(0.0, distance - radius);
+    double voxel_dist_max = distance + radius;
 
-        // 计算到传感器原点的欧几里得距离
-        double distance = vertex_camera.norm();
-        voxel_dist_min = std::min(voxel_dist_min, distance);
-        voxel_dist_max = std::max(voxel_dist_max, distance);
+    double min_azimuth, max_azimuth, min_elevation, max_elevation;
+    computeAngularBounds(center_camera, distance, half_res, min_azimuth, max_azimuth, min_elevation, max_elevation);
+    
+    // // 初始化距离和角度范围
+    // double voxel_dist_min = std::numeric_limits<double>::max();
+    // double voxel_dist_max = std::numeric_limits<double>::lowest();
+    // double min_azimuth = std::numeric_limits<double>::max();
+    // double max_azimuth = std::numeric_limits<double>::lowest();
+    // double min_elevation = std::numeric_limits<double>::max();
+    // double max_elevation = std::numeric_limits<double>::lowest();
+    
+    // bool any_vertex_in_front = false;
+    
+    // // 一次遍历8个顶点，同时计算距离范围和角度范围
+    // for (int i = 0; i < 8; ++i) {
+    //     Eigen::Vector3d vertex = voxel_center;
+    //     vertex.x() += (i & 1) ? half_res : -half_res;
+    //     vertex.y() += (i & 2) ? half_res : -half_res;
+    //     vertex.z() += (i & 4) ? half_res : -half_res;
         
-        // 同时计算该顶点的方位角和仰角
-        double azimuth, elevation;
-        cartesianToPolar(vertex_camera, azimuth, elevation);
+    //     // 转换到相机坐标系
+    //     Eigen::Vector3d vertex_camera = R_W_2_C * vertex + T_W_2_C;
+
+    //     // 计算到传感器原点的欧几里得距离
+    //     double distance = vertex_camera.norm();
+    //     voxel_dist_min = std::min(voxel_dist_min, distance);
+    //     voxel_dist_max = std::max(voxel_dist_max, distance);
         
-        // 更新角度范围
-        min_azimuth = std::min(min_azimuth, azimuth);
-        max_azimuth = std::max(max_azimuth, azimuth);
-        min_elevation = std::min(min_elevation, elevation);
-        max_elevation = std::max(max_elevation, elevation);
-    }
+    //     // 同时计算该顶点的方位角和仰角
+    //     double azimuth, elevation;
+    //     cartesianToPolar(vertex_camera, azimuth, elevation);
+        
+    //     // 更新角度范围
+    //     min_azimuth = std::min(min_azimuth, azimuth);
+    //     max_azimuth = std::max(max_azimuth, azimuth);
+    //     min_elevation = std::min(min_elevation, elevation);
+    //     max_elevation = std::max(max_elevation, elevation);
+    // }
     
     // 如果没有顶点在相机前方，返回
     // if (!any_vertex_in_front) {
@@ -988,7 +1082,6 @@ VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
     }
     
     // === 步骤 5: 计算自适应有效比率 ===
-    double distance = center_camera.norm();
     double adaptive_ratio = getAdaptiveValidRatio(distance, stats.std_dev);
     double final_valid_ratio = valid_ratio * adaptive_ratio;
 
@@ -2019,18 +2112,59 @@ void PCSOGMMap::cartesianToPolar(const Eigen::Vector3d& pt_camera, double& azimu
 // 极角到像素坐标的转换
 // 更新极角到像素坐标的转换以适配球面投影
 void PCSOGMMap::polarToPixel(double azimuth, double elevation, int& u, int& v) const {
-    // 球面投影：将角度直接映射到像素坐标
-    // 水平方向：将方位角从[fov_theta_min_rad_, fov_theta_max_rad_]映射到[0, depth_width_-1]
-    double theta_normalized = (azimuth - fov_theta_min_rad_) / (fov_theta_max_rad_ - fov_theta_min_rad_);
-    u = static_cast<int>(theta_normalized * depth_width_ + 0.5);
-    
-    // 垂直方向：将仰角从[fov_phi_min_rad_, fov_phi_max_rad_]映射到[0, depth_height_-1]
-    double phi_normalized = (elevation - fov_phi_min_rad_) / (fov_phi_max_rad_ - fov_phi_min_rad_);
-    v = static_cast<int>(phi_normalized * depth_height_ + 0.5);
+    u = rad2idx(azimuth, true);   // 水平方向
+    v = rad2idx(elevation, false); // 垂直方向
     
     // 确保像素坐标在有效范围内
     u = std::max(0, std::min(u, depth_width_ - 1));
     v = std::max(0, std::min(v, depth_height_ - 1));
+}
+
+int PCSOGMMap::rad2idx(double rad, bool is_horizontal) const {
+    int idx = 0;
+    
+    if (is_horizontal) {
+        // 检查是否在FOV范围内
+        if (rad < fov_theta_min_rad_ || rad > fov_theta_max_rad_) {
+            return -1; // 超出FOV范围
+        }
+        
+        // 处理边界情况
+        if (fabs(rad - fov_theta_max_rad_) < sensor_res_hor_rad_.back()) {
+            return depth_width_ - 1;
+        }
+        
+        // 分段计算索引
+        for (size_t i = 1; i < fov_theta_range_rad_.size(); ++i) {
+            if (rad > fov_theta_range_rad_[i]) {
+                idx += polar_M_[i-1];
+            } else {
+                idx += floor((rad - fov_theta_range_rad_[i-1]) / sensor_res_hor_rad_[i-1]);
+                return idx;
+            }
+        }
+    } else {
+        // 检查是否在FOV范围内
+        if (rad < fov_phi_min_rad_ || rad > fov_phi_max_rad_) {
+            return -1; // 超出FOV范围
+        }
+        
+        // 处理边界情况
+        if (fabs(rad - fov_phi_max_rad_) < sensor_res_vert_rad_.back()) {
+            return 0;
+        }
+        
+        // 分段计算索引
+        for (size_t i = 1; i < fov_phi_range_rad_.size(); ++i) {
+            if (rad > fov_phi_range_rad_[i]) {
+                idx += polar_N_[i-1];
+            } else {
+                idx += floor((rad - fov_phi_range_rad_[i-1]) / sensor_res_vert_rad_[i-1]);
+                return depth_height_ - 1 - idx; // 翻转索引，深度图纵向索引从上到下为0~depth_height_-1
+            }
+        }
+    }
+    return idx;
 }
 
 // 计算体素边界的极角范围
@@ -2038,7 +2172,7 @@ void PCSOGMMap::computeAngularBounds(const Eigen::Vector3d& center_camera, doubl
                                        double radius, double& min_azimuth, double& max_azimuth,
                                        double& min_elevation, double& max_elevation) {
     // 计算体素在相机坐标系下的视角范围
-    double angular_size = atan2(radius, distance);
+    double angular_size = asin(radius / distance);
     
     // 计算中心点的方位角和仰角
     double center_azimuth, center_elevation;
@@ -2131,11 +2265,12 @@ DepthPatchStats PCSOGMMap::getDepthPatchStatsFromPyramid(int level,
     for (int v = scaled_min_v; v <= scaled_max_v; ++v) {
         if (v >= level_height) break;
         
-        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
         for (int u = scaled_min_u; u <= scaled_max_u; ++u) {
             if (u >= level_width) break;
             
-            double pixel_depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
+            double pixel_depth = 0.0;
+            
+            pixel_depth = static_cast<double>(depth_image.at<float>(v, u));
             
             if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
                 total_sampled++;
@@ -2352,15 +2487,19 @@ DepthPatchStats PCSOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
     for (int v = min_v; v <= max_v; v += step_v) {
         if (v < 0 || v >= depth_height_) continue;
         
-        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
+        // const uint16_t* row_ptr_16 = depth_image.ptr<uint16_t>(v);
+        const float* row_ptr = depth_image.ptr<float>(v);
         int start_u = min_u + (row_offset % step_u);
         
         for (int u = start_u; u <= max_u; u += step_u) {
             if (u < 0 || u >= depth_width_) continue;
             
-            double pixel_depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
-            // ROS_INFO_STREAM("Pixel depth at (" << u << ", " << v << "): " << pixel_depth <<" "<<inv_depth_scaling_factor_);
-            
+            double pixel_depth = static_cast<double>(row_ptr[u]);
+            // if(pixel_depth!=-1.0){
+            //     ROS_INFO_STREAM("Pixel depth at (" << u << ", " << v << "): " 
+            //                 << pixel_depth);
+            // }
+                
             // 检查是否为有效深度
             if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
                 total_sampled_pixels++;
@@ -2918,7 +3057,7 @@ void PCSOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
         int new_height = current_level.rows / 2;
         
         // 防止尺寸过小
-        if (new_width < 32 || new_height < 32) {
+        if (new_width < min_width_pixels_ || new_height < min_height_pixels_) {
             break;
         }
         
@@ -2931,13 +3070,15 @@ void PCSOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
         
         current_level = next_level;
     }
+    // std::cout << "[PCSOGMMap] Depth pyramid built with " << depth_pyramid_.depth_levels.size() 
+    //           << " levels." << std::endl;
     
     pyramid_ready_ = true;
 }
 
 
 void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
-    dst.create(dst_height, dst_width, CV_16U);
+    dst.create(dst_height, dst_width, CV_32FC1);
     
     double scale_x = static_cast<double>(src.cols) / dst_width;
     double scale_y = static_cast<double>(src.rows) / dst_height;
@@ -2961,23 +3102,24 @@ void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, 
             int count = 0;
             
             for (int sy = src_y_start; sy < src_y_end; ++sy) {
-                const uint16_t* src_row = src.ptr<uint16_t>(sy);
+                // const uint16_t* src_row = src.ptr<uint16_t>(sy);
+                const float* src_row = src.ptr<float>(sy);
                 for (int sx = src_x_start; sx < src_x_end; ++sx) {
-                    uint16_t depth_val = src_row[sx];
-                    double depth = static_cast<double>(depth_val) * inv_depth_scaling_factor_;
+                    double depth = static_cast<double>(src_row[sx]);
                     
                     if (depth > depth_mindist_ && depth < depth_maxdist_) {
-                        sum += depth_val;
+                        // sum += depth_val;
+                        sum += depth;
                         count++;
                     }
                 }
             }
             
-            // 如果区域内有有效深度值，使用均值；否则设为0
             if (count > 0) {
-                dst_row[x] = static_cast<uint16_t>(sum / count);
+                double avg_depth = sum / count;
+                dst.at<float>(y, x) = static_cast<float>(avg_depth);
             } else {
-                dst_row[x] = 0;
+                dst.at<float>(y, x) = -1.0f;  // 无效值标记
             }
         }
     }
@@ -2992,4 +3134,80 @@ int PCSOGMMap::selectPyramidLevel(int projection_area) const {
         }
     }
     return depth_pyramid_.depth_levels.size() - 1;
+}
+
+void PCSOGMMap::processDepthImageOnce(const cv::Mat &depth_image) {
+    
+    // 获取深度图尺寸
+    int cols = depth_image.cols;
+    int rows = depth_image.rows;
+    
+    // === 步骤1: 创建积分图像的临时数据结构 ===
+    depth_integral_.create(rows + 1, cols + 1, CV_64F);
+    depth_squared_integral_.create(rows + 1, cols + 1, CV_64F);
+    depth_valid_count_.create(rows + 1, cols + 1, CV_32S);
+    
+    // 初始化第一行和第一列为0
+    for(int x = 0; x <= cols; ++x) {
+        depth_integral_.at<double>(0, x) = 0.0;
+        depth_squared_integral_.at<double>(0, x) = 0.0;
+        depth_valid_count_.at<int>(0, x) = 0;
+    }
+    for(int y = 1; y <= rows; ++y) {
+        depth_integral_.at<double>(y, 0) = 0.0;
+        depth_squared_integral_.at<double>(y, 0) = 0.0;
+        depth_valid_count_.at<int>(y, 0) = 0;
+    }
+    
+    // === 步骤2: 构建深度图金字塔 ===
+    buildDepthPyramid(depth_image);
+    
+    // === 步骤3: 统一遍历深度图 ===
+    std::vector<double> row_cumsum(cols + 1, 0.0);
+    std::vector<double> row_cumsum_squared(cols + 1, 0.0);
+    std::vector<int> row_cumcount(cols + 1, 0);
+    
+    for (int v = 0; v < rows; ++v) {
+        // const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
+        const float * row_ptr = depth_image.ptr<float>(v);
+        
+        // 重置行累计值
+        std::fill(row_cumsum.begin(), row_cumsum.end(), 0.0);
+        std::fill(row_cumsum_squared.begin(), row_cumsum_squared.end(), 0.0);
+        std::fill(row_cumcount.begin(), row_cumcount.end(), 0);
+        
+        for (int u = 0; u < cols; ++u) {
+            // double depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
+            double depth = static_cast<double>(row_ptr[u]);
+            
+            // === 3.1: 更新积分图像 ===
+            double curr_sum = 0.0;
+            double curr_sum_squared = 0.0;
+            int curr_count = 0;
+            
+            if (depth > depth_mindist_ && depth < depth_maxdist_) {
+                curr_sum = depth;
+                curr_sum_squared = depth * depth;
+                curr_count = 1;
+            }
+            
+            // 更新行累计值
+            row_cumsum[u + 1] = row_cumsum[u] + curr_sum;
+            row_cumsum_squared[u + 1] = row_cumsum_squared[u] + curr_sum_squared;
+            row_cumcount[u + 1] = row_cumcount[u] + curr_count;
+            
+            // 更新积分图像
+            depth_integral_.at<double>(v + 1, u + 1) = 
+                depth_integral_.at<double>(v, u + 1) + row_cumsum[u + 1];
+            depth_squared_integral_.at<double>(v + 1, u + 1) = 
+                depth_squared_integral_.at<double>(v, u + 1) + row_cumsum_squared[u + 1];
+            depth_valid_count_.at<int>(v + 1, u + 1) = 
+                depth_valid_count_.at<int>(v, u + 1) + row_cumcount[u + 1];
+            
+        }
+    }
+    
+    // 标记各种预处理完成
+    integral_images_ready_ = true;
+    pyramid_ready_ = true;
 }

@@ -119,14 +119,14 @@ int PointCloudToDepthMap::rad2idx(float rad, bool is_horizontal) const {
         }
     } else {
         if (fabs(rad - fov_phi_max_rad_) < sensor_res_vert_rad_.back()) {
-            return polar_height_ - 1;
+            return 0;
         }
         for (size_t i = 1; i < fov_phi_range_rad_.size(); ++i) {
             if (rad > fov_phi_range_rad_[i]) {
                 idx += polar_N_[i-1];
             } else {
                 idx += floor((rad - fov_phi_range_rad_[i-1]) / sensor_res_vert_rad_[i-1]);
-                return idx;
+                return polar_height_ - 1 - idx; // 翻转索引，深度图纵向索引从上到下为0~polar_height_-1
             }
         }
     }

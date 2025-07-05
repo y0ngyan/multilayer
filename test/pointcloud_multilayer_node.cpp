@@ -218,6 +218,12 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_pcl(new pcl::PointCloud<pcl::PointXYZ>);
     pcl::fromROSMsg(*cloud_msg, *cloud_pcl);
 
+    static int frame_count = 0;
+    static double total_time = 0.0;
+    frame_count++;
+    ros::Time t1, t2;
+    t1 = ros::Time::now();
+
     // --- 核心逻辑替换: 使用球面投影生成深度图 ---
     // 调用转换器，输入传感器坐标系下的点云，输出球面投影深度图 (CV_32FC1)
     cv::Mat depth_map_32f = g_pointcloud_converter.update(*cloud_pcl);
@@ -270,6 +276,19 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
         }
     }
 
+    {
+        std::lock_guard<std::mutex> lock(map_mutex_);
+        map_.processDepthImageOnce(camData_.depth_image);
+    }
+    t2 = ros::Time::now();
+    double current_time_ms = (t2 - t1).toSec() * 1000.0;
+    total_time += current_time_ms;
+    if (frame_count % 10 == 0)
+    {
+        std::cout << "[Occupancy] "
+                  << "current time: " << current_time_ms << "ms, average time: " << total_time / frame_count << "ms" << std::endl;
+    }
+
     depth_need_update_ = true;
 }
 
@@ -299,14 +318,14 @@ void updateMapCallback(const ros::TimerEvent &)
     depth_need_update_ = false;
 
     update_num++;
-    occ_all_t += (t2 - t1).toSec();
+    occ_all_t += (t2 - t1).toSec() * 1000.0; // 转换为毫秒
     if ((t2 - t1).toSec() > occ_max_t)
-        occ_max_t = (t2 - t1).toSec();
+        occ_max_t = (t2 - t1).toSec() * 1000.0; // 转换为毫秒
 
     if (update_num % 10 == 0)
     {
         std::cout << "[Occupancy] "
-                  << "max time: " << occ_max_t << ", average time: " << occ_all_t / update_num << ", time: " << (t2 - t1).toSec() << std::endl;
+                  << "max time: " << occ_max_t << ", average time: " << occ_all_t / update_num << ", time: " << (t2 - t1).toSec() * 1000.0 << std::endl;
     }
 }
 
@@ -471,17 +490,26 @@ void setLidarConverterParams(const std::string& filename)
     }
 
     // 调用更新后的setCameraParameters函数
+    // map_.setCameraParameters(
+    //     fov_theta_range_deg,      // 水平FOV范围
+    //     fov_phi_range_deg,        // 垂直FOV范围
+    //     g_pointcloud_converter.getDepthMapWidth(),   // 深度图宽度
+    //     g_pointcloud_converter.getDepthMapHeight(),  // 深度图高度
+    //     camData_.k_depth_scaling_factor,  // 深度缩放因子
+    //     camData_.depth_maxdist,   // 最大深度距离
+    //     camData_.depth_mindist,   // 最小深度距离
+    //     1,                        // 像素跳跃步长
+    //     camData_.R_C_2_B,        // 传感器到机体的旋转矩阵
+    //     camData_.T_C_2_B         // 传感器到机体的平移向量
+    // );
     map_.setCameraParameters(
         fov_theta_range_deg,      // 水平FOV范围
         fov_phi_range_deg,        // 垂直FOV范围
-        g_pointcloud_converter.getDepthMapWidth(),   // 深度图宽度
-        g_pointcloud_converter.getDepthMapHeight(),  // 深度图高度
+        sensor_res_hor_deg,       // 水平分辨率
+        sensor_res_vert_deg,      // 垂直分辨率
         camData_.k_depth_scaling_factor,  // 深度缩放因子
         camData_.depth_maxdist,   // 最大深度距离
-        camData_.depth_mindist,   // 最小深度距离
-        1,                        // 像素跳跃步长
-        camData_.R_C_2_B,        // 传感器到机体的旋转矩阵
-        camData_.T_C_2_B         // 传感器到机体的平移向量
+        camData_.depth_mindist   // 最小深度距离
     );
 
     std::cout << "[Param INIT] FOV theta: [" << fov_theta_range_deg[0] << ", " << fov_theta_range_deg[1] << "] deg" << std::endl;

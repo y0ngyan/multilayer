@@ -221,9 +221,6 @@ private:
     // 用于追踪所有被激活（非空）的Block的线性索引
     std::unordered_set<int> active_block_indices_; 
 
-    double sub_voxel_radius_, voxel_radius_, block_radius_;
-    double sub_radius_ratio_, voxel_radius_ratio_, block_radius_ratio_;
-
     Eigen::Vector3d map_size_;
     Eigen::Vector3i origin_block_;
     Eigen::Vector3i block_num_;
@@ -260,11 +257,18 @@ private:
     double fov_theta_min_rad_, fov_theta_max_rad_; // 水平FOV范围 (弧度)
     double fov_phi_min_rad_, fov_phi_max_rad_;     // 垂直FOV范围 (弧度)
 
+    // 弧度制的参数
+    std::vector<float> fov_theta_range_rad_;
+    std::vector<float> fov_phi_range_rad_;
+    std::vector<float> sensor_res_hor_rad_;
+    std::vector<float> sensor_res_vert_rad_;
+
+    std::vector<int> polar_M_; // 水平分段像素数
+    std::vector<int> polar_N_; // 垂直分段像素数
+
     int depth_width_, depth_height_;
     double k_depth_scaling_factor_;
     double inv_depth_scaling_factor_;
-    Eigen::Matrix3d R_C_2_B_;
-    Eigen::Vector3d T_C_2_B_;
 
     std::vector<int> slideClearIndex_;
 
@@ -300,6 +304,8 @@ private:
 
     // 金字塔相关的阈值
     int pyramid_area_threshold_[4] = {64, 256, 1024, 4096}; // 每层的投影面积阈值
+    int min_width_pixels_ = 32;  // 最小宽度像素数
+    int min_height_pixels_ = 32; // 最小高度像素数
 
     // 金字塔相关函数
     void buildDepthPyramid(const cv::Mat& depth_image);
@@ -345,6 +351,7 @@ private:
     
     // 极角到像素坐标的转换
     void polarToPixel(double azimuth, double elevation, int& u, int& v) const;
+    int rad2idx(double rad, bool is_horizontal) const;
     DepthPatchStats getDepthPatchStats(const cv::Mat &depth_image,
                                             int min_u, int max_u, int min_v, int max_v,
                                             double voxel_z_min, double voxel_z_max);
@@ -382,6 +389,9 @@ private:
     inline Eigen::Vector3d pixelToWorld(int u, int v, double depth, 
                                        const Eigen::Matrix3d &R_C_2_W,
                                        const Eigen::Vector3d &T_C_2_W) const;
+
+    
+    void setupDepthMapSize();
 public:
     PCSOGMMap();
     ~PCSOGMMap();
@@ -389,6 +399,14 @@ public:
     void init(std::string filename);
     
     // <<-- MODIFIED: setCameraParameters 函数签名更新 -->>
+    void setCameraParameters(const std::vector<double>& fov_theta_range_deg,
+                                     const std::vector<double>& fov_phi_range_deg,
+                                     const std::vector<double>& sensor_res_hor_deg,
+                                     const std::vector<double>& sensor_res_vert_deg,
+                                     double k_depth_scaling_factor,
+                                     double depth_maxdist,
+                                     double depth_mindist);
+
     void setCameraParameters(const std::vector<double>& fov_theta_range_deg,
                              const std::vector<double>& fov_phi_range_deg,
                              int depth_width, int depth_height,
@@ -426,14 +444,7 @@ public:
     void getLocalMapState(std::vector<multilayer::VoxelGridMsg>& occupied_cells) const;
 
     // 新增：统一的深度图处理方法，一次遍历完成所有预处理
-    void processDepthImageOnce(const cv::Mat &depth_image, 
-                              const Eigen::Matrix3d &R_C_2_W,
-                              const Eigen::Vector3d &T_C_2_W,
-                              pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr,
-                              pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
-                              Eigen::Vector3d &local_map_boundary_min,
-                              Eigen::Vector3d &local_map_boundary_max,
-                              const int depth_filter_margin);
+    void processDepthImageOnce(const cv::Mat &depth_image);
 
     // 多分辨接口函数
     const std::vector<LayerVoxel>& getNewOccupiedLayerVoxels() const;

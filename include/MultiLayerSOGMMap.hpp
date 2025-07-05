@@ -421,7 +421,6 @@ public:
     // 新增：获取局部地图中所有被占据的、多分辨率栅格的状态
     void getLocalMapState(std::vector<multilayer::VoxelGridMsg>& occupied_cells) const;
 
-    public:
     // 新增：统一的深度图处理方法，一次遍历完成所有预处理
     void processDepthImageOnce(const cv::Mat &depth_image, 
                               const Eigen::Matrix3d &R_C_2_W,

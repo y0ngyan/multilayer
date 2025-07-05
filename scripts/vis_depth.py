@@ -13,7 +13,7 @@ class DepthViewer:
         rospy.init_node('depth_viewer_interactive', anonymous=True)
 
         # --- Parameters ---
-        self.depth_image_topic = rospy.get_param('~depth_image_topic', '/depth_image')
+        self.depth_image_topic = rospy.get_param('~depth_image_topic', '/generated_depth') # Default topic for depth images
         # Max depth for visualization normalization.
         # For 32FC1 (float, usually meters): this value is in meters.
         # For 16UC1 (uint16, usually mm): this value is in mm (or meters if <100, then auto-multiplied by 1000).
