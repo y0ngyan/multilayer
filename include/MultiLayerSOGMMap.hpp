@@ -297,6 +297,13 @@ private:
 
     // 金字塔相关的阈值
     int pyramid_area_threshold_[4] = {64, 256, 1024, 4096}; // 每层的投影面积阈值
+    int min_width_pixels_ = 32;  // 最小宽度像素数
+    int min_height_pixels_ = 32; // 最小高度像素数
+
+    // 添加查找表相关成员
+    std::vector<int> pyramid_lookup_table_;
+    int max_area_for_lookup_;
+    bool is_pyramid_lookup_table_ready_ = false;
 
     // 金字塔相关函数
     void buildDepthPyramid(const cv::Mat& depth_image);
@@ -305,7 +312,8 @@ private:
         int min_u, int max_u, int min_v, int max_v,
         double voxel_z_min, double voxel_z_max);
     void poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height);
-    
+    void buildPyramidLookupTable();
+
      // 预计算积分图像函数
     void precomputeDepthIntegralImage(const cv::Mat &depth_image);
     // 使用积分图像的深度统计函数
@@ -423,6 +431,15 @@ public:
 
     // 新增：统一的深度图处理方法，一次遍历完成所有预处理
     void processDepthImageOnce(const cv::Mat &depth_image, 
+                              const Eigen::Matrix3d &R_C_2_W,
+                              const Eigen::Vector3d &T_C_2_W,
+                              pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr,
+                              pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
+                              Eigen::Vector3d &local_map_boundary_min,
+                              Eigen::Vector3d &local_map_boundary_max,
+                              const int depth_filter_margin);
+
+    void processDepthImageOnceWithoutInt(const cv::Mat &depth_image, 
                               const Eigen::Matrix3d &R_C_2_W,
                               const Eigen::Vector3d &T_C_2_W,
                               pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr,

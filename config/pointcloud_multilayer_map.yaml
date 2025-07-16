@@ -2,37 +2,37 @@
 ---
 OccMap:
   resolution: 0.1 # (unit: m)
-  map_x: 160 # (unit: m)
-  map_y: 160 # (unit: m)
+  map_x: 200 # (unit: m)
+  map_y: 200 # (unit: m)
   map_z: 40 # (unit: m)
   voxel_depth: 2
   block_depth: 3
-  near_distance_threshold: 20.0
+  near_distance_threshold: 40.0
   far_distance_threshold: 60.0
 
-  min_valid_ratio_sub: 0.3
-  min_valid_ratio_voxel: 0.15
-  min_valid_ratio_block: 0.1
+  min_valid_ratio_sub: 0.5
+  min_valid_ratio_voxel: 0.25
+  min_valid_ratio_block: 0.25
 
   valid_ratio_base: 1.0       # 基础比例 (理想情况下的valid_ratio)
-  valid_ratio_min: 0.1       # 最小比例 (最差情况下的valid_ratio)
-  distance_decay_rate: 0.15   # 距离衰减系数 k_d
-  consistency_factor: 5.0  # 一致性因子 k_c
+  valid_ratio_min: 0.25       # 最小比例 (最差情况下的valid_ratio)
+  distance_decay_rate: 0.10   # 距离衰减系数 k_d
+  consistency_factor: 3.0  # 一致性因子 k_c
 
   min_valid_ratio_ratio: 0.1
 
   # 基于比例的性能优化参数
-  occlusion_ratio_threshold: 0.95   # 遮挡判断的比例阈值
-  free_ratio_threshold: 0.95        # 自由判断的比例阈值
+  occlusion_ratio_threshold: 0.999   # 遮挡判断的比例阈值
+  free_ratio_threshold: 0.999        # 自由判断的比例阈值
 
   depth_threshold_subvoxel: 0.0    # 判断是否是否相较阈值
   depth_threshold_voxel: 0.0       
   depth_threshold_block: 0.0   
 
   # 金字塔相关参数
-  pyramid_area_threshold_level0: 64    # 第0层投影面积阈值
-  pyramid_area_threshold_level1: 256   # 第1层投影面积阈值  
-  pyramid_area_threshold_level2: 1024  # 第2层投影面积阈值
+  pyramid_area_threshold_level0: 256    # 第0层投影面积阈值
+  pyramid_area_threshold_level1: 512   # 第1层投影面积阈值  
+  pyramid_area_threshold_level2: 2048  # 第2层投影面积阈值
   pyramid_area_threshold_level3: 4096  # 第3层投影面积阈值
 
   min_width_pixels: 32  # 最小宽度像素数
@@ -44,7 +44,7 @@ Probability:
   # p_min: 0.10
   # p_max: 0.97
   # p_occ: 0.80
-  p_hit: 0.7
+  p_hit: 0.85
   p_miss: 0.4
   p_min: 0.12
   p_max: 0.97
@@ -54,17 +54,26 @@ LiDAR:
   # 激光雷达参数
   # fov_theta_range: [-35.2, 35.2]  # 水平视场角范围 (度)
   # fov_phi_range: [-38.7, 38.7]    # 垂直视场角范围 (度)
-  # fov_depth: [40.0]                  # 最大探测距离 (米)
+  # fov_depth: [80.0]                  # 最大探测距离 (米)
   # sensor_res_hor: [0.2]             # 水平分辨率 (度)
   # sensor_res_vert: [0.8]            # 垂直分辨率 (度)
+
+  # kitti
+  # fov_theta_range: [-180.0, 180.0]  # 水平视场角范围 (度)
+  # fov_phi_range: [-25.24, 4.12]    # 垂直视场角范围 (度)
+  # fov_depth: [80.0]                  # 最大探测距离 (米)
+  # sensor_res_hor: [0.12]             # 水平分辨率 (度)
+  # sensor_res_vert: [0.4]            # 垂直分辨率 (度)
+
+  # newer college
   fov_theta_range: [-180.0, 180.0]  # 水平视场角范围 (度)
-  fov_phi_range: [-25.24, 4.12]    # 垂直视场角范围 (度)
-  fov_depth: [80.0]                  # 最大探测距离 (米)
-  sensor_res_hor: [0.12]             # 水平分辨率 (度)
-  sensor_res_vert: [0.4]            # 垂直分辨率 (度)
-  
+  fov_phi_range: [-45.73, 46.27]    # 垂直视场角范围 (度)
+  fov_depth: [100.0]                  # 最大探测距离 (米)
+  sensor_res_hor: [0.2]             # 水平分辨率 (度)
+  sensor_res_vert: [0.7]            # 垂直分辨率 (度)
+
   # 处理参数
-  depth_mindist: 0.1
+  depth_mindist: 1.0
   depth_filter_margin: 20
   skip_pixel: 4
   min_valid_ratio: 0.1

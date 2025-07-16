@@ -16,36 +16,41 @@ OccMap:
   # near_distance_threshold: 8
   # far_distance_threshold: 10
   resolution: 0.1 # (unit: m)
-  map_x: 160 # (unit: m)
-  map_y: 160 # (unit: m)
-  map_z: 30 # (unit: m)
+  map_x: 80 # (unit: m)
+  map_y: 80 # (unit: m)
+  map_z: 40 # (unit: m)
   voxel_depth: 2
   block_depth: 3
-  near_distance_threshold: 20
-  far_distance_threshold: 30
+  near_distance_threshold: 30
+  far_distance_threshold: 35
 
   min_valid_ratio_sub: 0.5
-  min_valid_ratio_voxel: 0.3
-  min_valid_ratio_block: 0.3
+  min_valid_ratio_voxel: 0.2
+  min_valid_ratio_block: 0.2
 
   valid_ratio_base: 1.0       # 基础比例 (理想情况下的valid_ratio)
-  valid_ratio_min: 0.2       # 最小比例 (最差情况下的valid_ratio)
+  valid_ratio_min: 0.25       # 最小比例 (最差情况下的valid_ratio)
   distance_decay_rate: 0.15 #距离衰减系数 k_d
   consistency_factor: 5.0  # 一致性因子 k_c
 
   min_valid_ratio_ratio: 0.1
 
   # 基于比例的性能优化参数
-  occlusion_ratio_threshold: 0.95   # 遮挡判断的比例阈值
-  free_ratio_threshold: 0.95        # 自由判断的比例阈值
+  occlusion_ratio_threshold: 0.999   # 遮挡判断的比例阈值
+  free_ratio_threshold: 0.999        # 自由判断的比例阈值
 
   depth_threshold_subvoxel: 0.0           # 体素z距离与像素平均值距离比较阈值
   depth_threshold_voxel: 0.0        # 体素z距离与体素平均值距离比较阈值
   depth_threshold_block: 0.0            # 体素z距离与体素平均值距离比较阈值
 
-  sub_radius_ratio: 0.5
-  voxel_radius_ratio: 0.5
-  block_radius_ratio: 0.5
+  # 金字塔相关参数
+  pyramid_area_threshold_level0: 256    # 第0层投影面积阈值
+  pyramid_area_threshold_level1: 512   # 第1层投影面积阈值  
+  pyramid_area_threshold_level2: 1024  # 第2层投影面积阈值
+  pyramid_area_threshold_level3: 4096  # 第3层投影面积阈值
+
+  min_width_pixels: 32  # 最小宽度像素数
+  min_height_pixels: 32 # 最小高度像素数
 
 SemanticKITTI:
   enable_auto_save: 0      # 是否启用自动保存
@@ -65,7 +70,7 @@ Probability:
   # p_max: 0.97
   # p_occ: 0.80
 
-  p_hit: 0.7
+  p_hit: 0.85
   p_miss: 0.4
   p_min: 0.12
   p_max: 0.97
@@ -116,7 +121,7 @@ DepthCamera:
   depth_maxdist: 40.0
   depth_mindist: 0.1
   depth_filter_margin: 10
-  skip_pixel: 4
+  skip_pixel: 1
 
   R_C_2_B: !!opencv-matrix #normal realsense
     rows: 3

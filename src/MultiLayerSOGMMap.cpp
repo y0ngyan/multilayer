@@ -71,8 +71,48 @@ void SOGMMap::init(std::string filename)
     consistency_factor_ = (double)(OccMap_node["consistency_factor"]);
     
     // 读取基于比例的性能优化参数
-    occlusion_ratio_threshold_ = (double)(OccMap_node["occlusion_ratio_threshold"], 0.95);
-    free_ratio_threshold_ = (double)(OccMap_node["free_ratio_threshold"], 0.95);
+    occlusion_ratio_threshold_ = (double)(OccMap_node["occlusion_ratio_threshold"]);
+    free_ratio_threshold_ = (double)(OccMap_node["free_ratio_threshold"]);
+    
+    // 读取金字塔阈值参数
+    pyramid_area_threshold_[0] = (int)(OccMap_node["pyramid_area_threshold_level0"]);
+    pyramid_area_threshold_[1] = (int)(OccMap_node["pyramid_area_threshold_level1"]);
+    pyramid_area_threshold_[2] = (int)(OccMap_node["pyramid_area_threshold_level2"]);
+    pyramid_area_threshold_[3] = (int)(OccMap_node["pyramid_area_threshold_level3"]);
+    min_width_pixels_ = (int)(OccMap_node["min_width_pixels"]);  // 默认最小宽度像素数
+    min_height_pixels_ = (int)(OccMap_node["min_height_pixels"]); // 默认最小高度像素数
+
+    // buildPyramidLookupTable();
+
+    // 验证金字塔阈值参数的有效性
+    for (int i = 0; i < 4; ++i) {
+        if (pyramid_area_threshold_[i] <= 0) {
+            std::cout << "[PCSOGMMap] 警告: 金字塔阈值 level " << i << " 无效，使用默认值" << std::endl;
+            // 使用默认值
+            int default_thresholds[4] = {64, 256, 1024, 4096};
+            pyramid_area_threshold_[i] = default_thresholds[i];
+        }
+    }
+    
+    // 确保阈值按递增顺序排列
+    for (int i = 1; i < 4; ++i) {
+        if (pyramid_area_threshold_[i] <= pyramid_area_threshold_[i-1]) {
+            std::cout << "[PCSOGMMap] 警告: 金字塔阈值未按递增顺序排列，自动调整" << std::endl;
+            pyramid_area_threshold_[i] = pyramid_area_threshold_[i-1] * 2;
+        }
+    }
+
+    std::cout << "[SOGMMap] 金字塔参数：" << std::endl;
+    std::cout << "  - occlusion_ratio_threshold: " << occlusion_ratio_threshold_ << std::endl;
+    std::cout << "  - free_ratio_threshold: " << free_ratio_threshold_ << std::endl;
+    std::cout << "  - pyramid_area_threshold: ["
+              << pyramid_area_threshold_[0] << ", "
+              << pyramid_area_threshold_[1] << ", "
+              << pyramid_area_threshold_[2] << ", "
+              << pyramid_area_threshold_[3] << "]" << std::endl;
+    std::cout << "  - min_width_pixels: " << min_width_pixels_ << std::endl;
+    std::cout << "  - min_height_pixels: " << min_height_pixels_ << std::endl;
+    
     
     // 计算各级分辨率和单位数量
     subvoxel_num_in_voxel_ = (1 << voxel_depth_);  // 2^voxel_depth
@@ -96,13 +136,6 @@ void SOGMMap::init(std::string filename)
     voxel_res_inv_ = 1.0 / voxel_res_;
     block_res_inv_ = 1.0 / block_res_;
 
-    sub_radius_ratio_ = (double)(OccMap_node["sub_radius_ratio"], 0.5);
-    voxel_radius_ratio_ = (double)(OccMap_node["voxel_radius_ratio"], 0.5);
-    block_radius_ratio_ = (double)(OccMap_node["block_radius_ratio"], 0.5);
-    sub_voxel_radius_ = sub_radius_ratio_ * sub_voxel_res_ * sqrt(3.0);
-    voxel_radius_ = voxel_radius_ratio_ * voxel_res_ * sqrt(3.0);
-    block_radius_ = block_radius_ratio_ * block_res_ * sqrt(3.0);
-    
     // 读取地图尺寸参数
     double map_x = (double)(OccMap_node["map_x"]);
     double map_y = (double)(OccMap_node["map_y"]);
@@ -860,9 +893,9 @@ VoxelProjectionStatus SOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
     
     // === 步骤 2: 计算投影范围并检查是否在图像内 ===
     double distance = center_camera.norm();
-    double radius = half_res * sqrt(3.0);
+    // double radius = half_res * sqrt(3.0);
     double min_azimuth, max_azimuth, min_elevation, max_elevation;
-    computeAngularBounds(center_camera, distance, radius, min_azimuth, max_azimuth, min_elevation, max_elevation);
+    computeAngularBounds(center_camera, distance, half_res, min_azimuth, max_azimuth, min_elevation, max_elevation);
     
     int min_u, min_v, max_u, max_v;
     polarToPixel(min_azimuth, min_elevation, min_u, min_v);
@@ -887,44 +920,53 @@ VoxelProjectionStatus SOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
     // === 步骤 3: 获取传感器深度区间和统计信息 ===
     DepthPatchStats stats = getDepthPatchStats(depth_image, min_u, max_u, min_v, max_v, voxel_z_min, voxel_z_max);
 
-    // if (center_camera.z() < 1.5 && center_camera.z() > 0.5 && layer_type == LayerType::SUBVOXEL) {
+    // if (center_camera.z() < 2.0 && center_camera.z() > 1.5 && layer_type == LayerType::VOXEL) {
     //     ROS_INFO_STREAM("[SOGMMap] Voxel projection at " << center_camera.transpose() 
-    //         << "u" << min_u << "-" << max_u << ", v" << min_v << "-" << max_v 
-    //         << "total pixels: " << (max_u - min_u + 1) * (max_v - min_v + 1));
+    //         << ", u" << min_u << "-" << max_u << ", v" << min_v << "-" << max_v 
+    //         << ", total pixels: " << (max_u - min_u + 1) * (max_v - min_v + 1)
+    //         << ", std_dev: " << stats.std_dev);
     // }
     
     if (!stats.has_valid_data || stats.total_pixels == 0) {
         return VoxelProjectionStatus::NO_DATA;
     }
 
+    if (stats.valid_pixels == 0) {
+        if (stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
+            return VoxelProjectionStatus::OCCLUDED;
+        }
+        else if (stats.pixels_after_ratio >= free_ratio_threshold_) {
+            return VoxelProjectionStatus::FREE;
+        }
+        else return VoxelProjectionStatus::NO_VALID_DATA;
+    }
+
+    double adaptive_ratio = getAdaptiveValidRatio(distance, stats.std_dev);
+    double final_valid_ratio = valid_ratio * adaptive_ratio;
+
+    if (stats.pixels_in_voxel_ratio < final_valid_ratio) {
+        if (stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
+            return VoxelProjectionStatus::OCCLUDED;
+        }
+        else if (stats.pixels_after_ratio >= free_ratio_threshold_) {
+            return VoxelProjectionStatus::FREE;
+        }
+        else return VoxelProjectionStatus::LESS_VALID_DATA;
+    }
+
     // 基于比例的遮挡和空闲判断（性能优化的核心）
-    // 如果95%的像素都在体素前方，则体素被遮挡
+    // 如果99%的像素都在体素前方，则体素被遮挡
     if (stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
         return VoxelProjectionStatus::OCCLUDED;
     }
 
-    // 如果95%的像素都在体素后方，则体素为空闲
+    // 如果99%的像素都在体素后方，则体素为空闲
     if (stats.pixels_after_ratio >= free_ratio_threshold_) {
         return VoxelProjectionStatus::FREE;
     }
-
-     if (stats.valid_pixels == 0) {
-        return VoxelProjectionStatus::NO_VALID_DATA;
-    }
     
-    // === 步骤 4: 计算自适应有效比率 ===
-    // double center_depth = center_camera.z(); // 使用体素中心深度进行归一化
-    // double normalized_std_dev = (center_depth > 1e-3) ? (stats.std_dev / center_depth) : stats.std_dev;
-    double adaptive_ratio = getAdaptiveValidRatio(distance, stats.std_dev);
-    double final_valid_ratio = valid_ratio * adaptive_ratio;
-
-    // === 步骤 5: 判断数据量少和是否匹配投影状态 ===
-    if (stats.pixels_in_voxel_ratio < final_valid_ratio) {
-        return VoxelProjectionStatus::LESS_VALID_DATA;
-    }
-
     // 基于体素范围内像素比例判断匹配状态
-    if (stats.pixels_in_voxel_ratio > 0) {
+    if (stats.pixels_in_voxel_ratio >= final_valid_ratio) {
         return VoxelProjectionStatus::MATCHED;
     }
 
@@ -1488,7 +1530,11 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                     block_status = projectVoxelOnce(depth_image, R_W_2_C, T_W_2_C, 
                                                     block_center, LayerType::BLOCK, block_res_, 
                                                     MIN_VALID_RATIO_BLOCK_, depth_threshold_block_);
-                    if (block_status != VoxelProjectionStatus::MATCHED) {
+                    if (block_status == VoxelProjectionStatus::FREE ||
+                        block_status == VoxelProjectionStatus::OCCLUDED ||
+                        block_status == VoxelProjectionStatus::NO_DATA || 
+                        block_status == VoxelProjectionStatus::NO_VALID_DATA ||
+                        block_status == VoxelProjectionStatus::NOT_MATCHED) {
                         should_continue = true;
                     }
                 }
@@ -1529,13 +1575,21 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                         continue;
                     }
                     
-                    // 执行层级切换（这个函数内部可能需要进一步优化）
-                    switchLayerWithProject(block_idx, T_C_2_W, depth_image, R_W_2_C, T_W_2_C);
-                    
-                    // 重新获取块引用
-                    block = blocks_[block_idx];
-                    if (block == nullptr) {
-                        continue;
+                    bool need_switch = true;
+                    if (block->layer_ == LayerType::SUBVOXEL) {
+                        // 如果是块级别，直接跳过
+                        need_switch = false;
+                    }
+
+                    if (need_switch){
+                        // 执行层级切换（这个函数内部可能需要进一步优化）
+                        switchLayerWithProject(block_idx, T_C_2_W, depth_image, R_W_2_C, T_W_2_C);
+                        
+                        // 重新获取块引用
+                        block = blocks_[block_idx];
+                        if (block == nullptr) {
+                            continue;
+                        }
                     }
                 }
                 
@@ -1573,7 +1627,12 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                                                                 voxel_center, LayerType::VOXEL, voxel_res_, 
                                                                                 MIN_VALID_RATIO_VOXEL_, depth_threshold_voxel_);
                             
-                            if (voxel_status != VoxelProjectionStatus::OUT_OF_IMAGE) {
+                            // if (voxel_status != VoxelProjectionStatus::OUT_OF_IMAGE) {
+                            if (voxel_status == VoxelProjectionStatus::MATCHED || 
+                                voxel_status == VoxelProjectionStatus::LESS_VALID_DATA ||
+                                voxel_status == VoxelProjectionStatus::OUT_OF_IMAGE ||
+                                voxel_status == VoxelProjectionStatus::FREE ||
+                                voxel_status == VoxelProjectionStatus::NOT_MATCHED) {
                                 for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
                                     Eigen::Vector3i subvoxel_grid_idx = localLinearToSubVoxelIdx(subvox_idx, voxel_grid_idx);
                                     Eigen::Vector3d subvoxel_center;
@@ -1586,6 +1645,12 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                     subvoxel_results.push_back({vox_idx, subvox_idx, status});
                                 }
                             }
+                            // else if (voxel_status == VoxelProjectionStatus::FREE){
+                            //     // 如果体素是空闲的，直接跳过子体素投影
+                            //     for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
+                            //         subvoxel_results.push_back({vox_idx, subvox_idx, VoxelProjectionStatus::FREE});
+                            //     }
+                            // }
                         }
                     }
                 }
@@ -1649,8 +1714,6 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
                                     case VoxelProjectionStatus::FREE:
-                                    
-                                    
                                     default:
                                         new_value = value + prob_miss_log_;
                                         value = std::min(std::max(new_value, clamp_min_log_), clamp_max_log_);
@@ -1709,7 +1772,6 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                 Block* block = nullptr;
                 Eigen::Vector3i block_grid_idx;
                 Eigen::Vector3d block_center;
-                bool was_free = false;
                 
                 // 第一次加锁：获取块信息并执行层级切换
                 {
@@ -1718,29 +1780,35 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                     if (block == nullptr) {
                         continue;
                     }
-                    
-                    was_free = block->is_free_;
                     block_grid_idx = linearToBlockIdx(block_idx);
                     blockIdxToWorld(block_grid_idx, block_center);
-                    
-                    bool need_update = switchLayerWithProjectWithUpdateGlobal(block_idx, T_C_2_W, depth_image, R_W_2_C, T_W_2_C);
-                    
-                    if (!need_update) {
-                        {
-                            std::lock_guard<std::mutex> active_lock(active_indices_mutex_);
-                            if (!block->is_free()) {
-                                active_block_indices_.insert(block_idx);
-                            } else {
-                                active_block_indices_.erase(block_idx);
-                            }
-                        }
-                        continue;
+
+                    bool need_switch = true;
+                    if (block->layer_ == LayerType::SUBVOXEL) {
+                        // 如果是块级别，直接跳过
+                        need_switch = false;
                     }
-                    
-                    // 重新获取块引用
-                    block = blocks_[block_idx];
-                    if (block == nullptr) {
-                        continue;
+
+                    if (need_switch) {                        
+                        bool need_update = switchLayerWithProjectWithUpdateGlobal(block_idx, T_C_2_W, depth_image, R_W_2_C, T_W_2_C);
+                        
+                        if (!need_update) {
+                            {
+                                std::lock_guard<std::mutex> active_lock(active_indices_mutex_);
+                                if (!block->is_free()) {
+                                    active_block_indices_.insert(block_idx);
+                                } else {
+                                    active_block_indices_.erase(block_idx);
+                                }
+                            }
+                            continue;
+                        }
+                        
+                        // 重新获取块引用
+                        block = blocks_[block_idx];
+                        if (block == nullptr) {
+                            continue;
+                        }
                     }
                 }
                 
@@ -1782,7 +1850,7 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                 voxel_status == VoxelProjectionStatus::LESS_VALID_DATA ||
                                 voxel_status == VoxelProjectionStatus::OUT_OF_IMAGE ||
                                 voxel_status == VoxelProjectionStatus::FREE ||
-                                voxel_status == VoxelProjectionStatus::NOT_MATCHED) {
+                                voxel_status == VoxelProjectionStatus::NOT_MATCHED ) {
                                 for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
                                     Eigen::Vector3i subvoxel_grid_idx = localLinearToSubVoxelIdx(subvox_idx, voxel_grid_idx);
                                     Eigen::Vector3d subvoxel_center;
@@ -1793,8 +1861,14 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                                                                 MIN_VALID_RATIO_SUB_, depth_threshold_subvoxel_);
                                     
                                     subvoxel_results.push_back({vox_idx, subvox_idx, status});
-                                }
+                                }                                
                             }
+                            // else if (voxel_status == VoxelProjectionStatus::FREE) {
+                            //     // 如果体素是空闲的，直接跳过子体素投影
+                            //     for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
+                            //         subvoxel_results.push_back({vox_idx, subvox_idx, VoxelProjectionStatus::FREE});
+                            //     }
+                            // }
                             // else if(){
                             //     for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
                             //         Eigen::Vector3i subvoxel_grid_idx = localLinearToSubVoxelIdx(subvox_idx, voxel_grid_idx);
@@ -1832,7 +1906,6 @@ void SOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image,
                                         continue;
                                     case VoxelProjectionStatus::NOT_MATCHED:
                                     case VoxelProjectionStatus::FREE:
-                                    
                                         updateOccupancyValue(voxel->occupancy_value_, voxel->is_free_, prob_miss_log_);
                                         break;
                                     case VoxelProjectionStatus::MATCHED:
@@ -2837,7 +2910,7 @@ void SOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
         int new_height = current_level.rows / 2;
         
         // 防止尺寸过小
-        if (new_width < 32 || new_height < 32) {
+        if (new_width < min_width_pixels_ || new_height < min_height_pixels_) {
             break;
         }
         
@@ -2854,6 +2927,53 @@ void SOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
     pyramid_ready_ = true;
 }
 
+
+// void SOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
+//     dst.create(dst_height, dst_width, CV_16U);
+    
+//     double scale_x = static_cast<double>(src.cols) / dst_width;
+//     double scale_y = static_cast<double>(src.rows) / dst_height;
+    
+//     for (int y = 0; y < dst_height; ++y) {
+//         uint16_t* dst_row = dst.ptr<uint16_t>(y);
+        
+//         for (int x = 0; x < dst_width; ++x) {
+//             // 计算源图像中对应的区域
+//             int src_x_start = static_cast<int>(x * scale_x);
+//             int src_x_end = static_cast<int>((x + 1) * scale_x);
+//             int src_y_start = static_cast<int>(y * scale_y);
+//             int src_y_end = static_cast<int>((y + 1) * scale_y);
+            
+//             // 确保边界安全
+//             src_x_end = std::min(src_x_end, src.cols);
+//             src_y_end = std::min(src_y_end, src.rows);
+            
+//             // 计算区域内有效深度值的均值
+//             double sum = 0.0;
+//             int count = 0;
+            
+//             for (int sy = src_y_start; sy < src_y_end; ++sy) {
+//                 const uint16_t* src_row = src.ptr<uint16_t>(sy);
+//                 for (int sx = src_x_start; sx < src_x_end; ++sx) {
+//                     uint16_t depth_val = src_row[sx];
+//                     double depth = static_cast<double>(depth_val) * inv_depth_scaling_factor_;
+                    
+//                     if (depth > depth_mindist_ && depth < depth_maxdist_) {
+//                         sum += depth_val;
+//                         count++;
+//                     }
+//                 }
+//             }
+            
+//             // 如果区域内有有效深度值，使用均值；否则设为0
+//             if (count > 0) {
+//                 dst_row[x] = static_cast<uint16_t>(sum / count);
+//             } else {
+//                 dst_row[x] = 0;
+//             }
+//         }
+//     }
+// }
 
 void SOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
     dst.create(dst_height, dst_width, CV_16U);
@@ -2875,9 +2995,9 @@ void SOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, in
             src_x_end = std::min(src_x_end, src.cols);
             src_y_end = std::min(src_y_end, src.rows);
             
-            // 计算区域内有效深度值的均值
-            double sum = 0.0;
-            int count = 0;
+            // 使用最小池化：寻找区域内的最小有效深度值
+            uint16_t min_depth_val = 0;
+            bool found_valid = false;
             
             for (int sy = src_y_start; sy < src_y_end; ++sy) {
                 const uint16_t* src_row = src.ptr<uint16_t>(sy);
@@ -2885,16 +3005,19 @@ void SOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, in
                     uint16_t depth_val = src_row[sx];
                     double depth = static_cast<double>(depth_val) * inv_depth_scaling_factor_;
                     
+                    // 检查是否为有效深度值
                     if (depth > depth_mindist_ && depth < depth_maxdist_) {
-                        sum += depth_val;
-                        count++;
+                        if (!found_valid || depth_val < min_depth_val) {
+                            min_depth_val = depth_val;
+                            found_valid = true;
+                        }
                     }
                 }
             }
             
-            // 如果区域内有有效深度值，使用均值；否则设为0
-            if (count > 0) {
-                dst_row[x] = static_cast<uint16_t>(sum / count);
+            // 如果区域内有有效深度值，使用最小值；否则设为0
+            if (found_valid) {
+                dst_row[x] = min_depth_val;
             } else {
                 dst_row[x] = 0;
             }
@@ -2911,6 +3034,66 @@ int SOGMMap::selectPyramidLevel(int projection_area) const {
         }
     }
     return depth_pyramid_.depth_levels.size() - 1;
+
+    // // 对于超大面积，直接返回最高层级
+    // if (projection_area > max_area_for_lookup_) {
+    //     return depth_pyramid_.depth_levels.size() - 1;
+    // }
+    
+    // // 直接查表，O(1)时间复杂度
+    // return pyramid_lookup_table_[projection_area];
+}
+
+void SOGMMap::buildPyramidLookupTable() {
+    // 找到最大阈值，确定查找表大小
+    max_area_for_lookup_ = pyramid_area_threshold_[depth_pyramid_.max_levels - 1];
+    pyramid_lookup_table_.resize(max_area_for_lookup_ + 1);
+    
+    // 预计算每个面积对应的金字塔层级
+    for (int area = 0; area <= max_area_for_lookup_; ++area) {
+        int level = 0;
+        for (int i = 0; i < depth_pyramid_.max_levels; ++i) {
+            if (area <= pyramid_area_threshold_[i] && i < depth_pyramid_.depth_levels.size()) {
+                level = i;
+                break;
+            }
+            level = depth_pyramid_.depth_levels.size() - 1;
+        }
+        pyramid_lookup_table_[area] = level;
+    }
+
+    // 打印查找表信息
+    std::cout << "[SOGMMap] Pyramid lookup table built successfully:" << std::endl;
+    std::cout << "  - Max area for lookup: " << max_area_for_lookup_ << std::endl;
+    std::cout << "  - Table size: " << pyramid_lookup_table_.size() << std::endl;
+    std::cout << "  - Pyramid thresholds: [";
+    for (int i = 0; i < 4; ++i) {
+        std::cout << pyramid_area_threshold_[i];
+        if (i < 3) std::cout << ", ";
+    }
+    std::cout << "]" << std::endl;
+    
+    // 打印一些关键区间的映射关系
+    std::cout << "  - Key area->level mappings:" << std::endl;
+    std::vector<int> sample_areas = {1, 10, 50, 100, 256, 512, 1024, 2048, 4096};
+    for (int area : sample_areas) {
+        if (area <= max_area_for_lookup_) {
+            std::cout << "    Area " << area << " -> Level " << pyramid_lookup_table_[area] << std::endl;
+        }
+    }
+    
+    // 打印每个层级的面积范围
+    std::cout << "  - Level ranges:" << std::endl;
+    int current_level = 0;
+    int range_start = 0;
+    for (int area = 1; area <= max_area_for_lookup_; ++area) {
+        if (pyramid_lookup_table_[area] != current_level) {
+            std::cout << "    Level " << current_level << ": areas " << range_start << "-" << (area-1) << std::endl;
+            current_level = pyramid_lookup_table_[area];
+            range_start = area;
+        }
+    }
+    std::cout << "    Level " << current_level << ": areas " << range_start << "-" << max_area_for_lookup_ << std::endl;
 }
 
 inline Eigen::Vector3d SOGMMap::pixelToWorld(int u, int v, double depth, 
@@ -2941,7 +3124,7 @@ void SOGMMap::processDepthImageOnce(const cv::Mat &depth_image,
     int rows = depth_image.rows;
     
     // 预分配内存以提高效率
-    size_t estimated_points = (rows / skip_pixel_) * (cols / skip_pixel_);
+    size_t estimated_points = rows * cols;
     ptws_hit_ptr->reserve(estimated_points);
     ptws_miss_ptr->reserve(estimated_points / 10); // 估计miss点较少
     
@@ -3012,9 +3195,7 @@ void SOGMMap::processDepthImageOnce(const cv::Mat &depth_image,
             
             // === 3.2: 采样生成点云（仅在采样点处执行）===
             if (v >= depth_filter_margin && v < rows - depth_filter_margin && 
-                u >= depth_filter_margin && u < cols - depth_filter_margin &&
-                (v - depth_filter_margin) % skip_pixel_ == 0 && 
-                (u - depth_filter_margin) % skip_pixel_ == 0) {
+                u >= depth_filter_margin && u < cols - depth_filter_margin) {
                 
                 if (row_ptr[u] == 0 || depth > depth_maxdist_) {
                     // Miss点：使用最大深度
@@ -3047,8 +3228,80 @@ void SOGMMap::processDepthImageOnce(const cv::Mat &depth_image,
             }
         }
     }
+
+    // if (!is_pyramid_lookup_table_ready_){
+    //     // 如果查找表还没有准备好，则构建它
+    //     buildPyramidLookupTable();
+    //     is_pyramid_lookup_table_ready_ = true;
+    // }
     
     // 标记各种预处理完成
     integral_images_ready_ = true;
     pyramid_ready_ = true;
+}
+
+void SOGMMap::processDepthImageOnceWithoutInt(const cv::Mat &depth_image, 
+                                   const Eigen::Matrix3d &R_C_2_W,
+                                   const Eigen::Vector3d &T_C_2_W,
+                                   pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr,
+                                   pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
+                                   Eigen::Vector3d &local_map_boundary_min,
+                                   Eigen::Vector3d &local_map_boundary_max,
+                                   const int depth_filter_margin) {
+    
+    // 清空输入的点云
+    ptws_hit_ptr->clear();
+    ptws_miss_ptr->clear();
+    
+    // 获取深度图尺寸
+    int cols = depth_image.cols;
+    int rows = depth_image.rows;
+    
+    // 预分配内存以提高效率
+    size_t estimated_points = rows * cols;
+    ptws_hit_ptr->reserve(estimated_points);
+    ptws_miss_ptr->reserve(estimated_points / 10); // 估计miss点较少
+    
+    // 初始化边界
+    Eigen::Vector3d camera_pos = T_C_2_W;
+    local_map_boundary_min = camera_pos;
+    local_map_boundary_max = camera_pos;
+    
+    // 遍历深度图生成点云
+    for (int v = depth_filter_margin; v < rows - depth_filter_margin; v++) {
+        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
+        
+        for (int u = depth_filter_margin; u < cols - depth_filter_margin; u++) {
+            double depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
+            
+            if (row_ptr[u] == 0 || depth > depth_maxdist_) {
+                // Miss点：使用最大深度
+                Eigen::Vector3d pt_w = pixelToWorld(u, v, depth_maxdist_, R_C_2_W, T_C_2_W);
+                
+                pcl::PointXYZ pt;
+                pt.x = pt_w(0);
+                pt.y = pt_w(1);
+                pt.z = pt_w(2);
+                ptws_miss_ptr->push_back(pt);
+                
+                // 更新边界
+                local_map_boundary_min = local_map_boundary_min.cwiseMin(pt_w);
+                local_map_boundary_max = local_map_boundary_max.cwiseMax(pt_w);
+                
+            } else if (depth >= depth_mindist_) {
+                // Hit点：使用实际深度
+                Eigen::Vector3d pt_w = pixelToWorld(u, v, depth, R_C_2_W, T_C_2_W);
+                
+                pcl::PointXYZ pt;
+                pt.x = pt_w(0);
+                pt.y = pt_w(1);
+                pt.z = pt_w(2);
+                ptws_hit_ptr->push_back(pt);
+                
+                // 更新边界
+                local_map_boundary_min = local_map_boundary_min.cwiseMin(pt_w);
+                local_map_boundary_max = local_map_boundary_max.cwiseMax(pt_w);
+            }
+        }
+    }
 }

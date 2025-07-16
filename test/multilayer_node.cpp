@@ -241,6 +241,15 @@ void depthOdomCallback(const sensor_msgs::ImageConstPtr &img, const nav_msgs::Od
                                   local_map_boundary_min_,
                                   local_map_boundary_max_,
                                   camData_.depth_filter_margin);
+        // map_.processDepthImageOnceWithoutInt(camData_.depth_image, 
+        //                           camData_.R_C_2_W, 
+        //                           camData_.T_C_2_W,
+        //                           &camData_.ptws_hit, 
+        //                           &camData_.ptws_miss,
+        //                           local_map_boundary_min_,
+        //                           local_map_boundary_max_,
+        //                           camData_.depth_filter_margin);
+
     }
     t2 = ros::Time::now();
     double current_time_ms = (t2 - t1).toSec() * 1000.0;

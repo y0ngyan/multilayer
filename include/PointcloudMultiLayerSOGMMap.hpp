@@ -247,8 +247,6 @@ private:
 
     double valid_ratio_base_;
     double valid_ratio_min_;
-    double angle_ratio_min_;
-    double angle_power_;
     double distance_decay_rate_;
     double consistency_factor_;
 
@@ -315,8 +313,6 @@ private:
         double voxel_z_min, double voxel_z_max);
     void poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height);
     
-     // 预计算积分图像函数
-    void precomputeDepthIntegralImage(const cv::Mat &depth_image);
     // 使用积分图像的深度统计函数
     DepthPatchStats getDepthPatchStatsFromIntegral(const cv::Mat &depth_image,
         int min_u, int max_u, int min_v, int max_v, 
@@ -327,9 +323,6 @@ private:
     std::vector<std::mutex> block_mutex_ = std::vector<std::mutex>(NUM_BLOCK_MUTEXES); // 块互斥锁
     std::mutex active_indices_mutex_;
 
-    // 线程安全的更新函数
-    void setCacheOccupancyThreadSafe(int index, int occ_value,  char current_raycast);
-
     // slide map
     Eigen::Vector3i computeBlockOrigin(const Eigen::Vector3d &new_camera_pos);
     void postShiftBlocks(const Eigen::Vector3i origin_block, const Eigen::Vector3i new_origin_block);
@@ -338,8 +331,6 @@ private:
     void resetBlock(int block_idx);
 
     // help for update occupancy
-    
-    void beyesProcess();
     
     // 计算点的方位角和仰角（相对于相机坐标系）
     void cartesianToPolar(const Eigen::Vector3d& pt_camera, double& azimuth, double& elevation);
@@ -385,11 +376,6 @@ private:
     
     // 辅助函数
     bool createDirectoryIfNotExists(const std::string& path);
-    // 内联函数：从像素坐标和深度计算世界坐标
-    inline Eigen::Vector3d pixelToWorld(int u, int v, double depth, 
-                                       const Eigen::Matrix3d &R_C_2_W,
-                                       const Eigen::Vector3d &T_C_2_W) const;
-
     
     void setupDepthMapSize();
 public:
@@ -406,16 +392,6 @@ public:
                                      double k_depth_scaling_factor,
                                      double depth_maxdist,
                                      double depth_mindist);
-
-    void setCameraParameters(const std::vector<double>& fov_theta_range_deg,
-                             const std::vector<double>& fov_phi_range_deg,
-                             int depth_width, int depth_height,
-                             double k_depth_scaling_factor = 1000.0,
-                             double depth_maxdist = 100.0,
-                             double depth_mindist = 0.1,
-                             int skip_pixel = 1,
-                             const Eigen::Matrix3d& R_C_2_B = Eigen::Matrix3d::Identity(),
-                             const Eigen::Vector3d& T_C_2_B = Eigen::Vector3d::Zero());
 
     void update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
         const cv::Mat &depth_image, const Eigen::Matrix3d &R_C_2_W,
@@ -436,9 +412,6 @@ public:
             
     bool saveSemanticKittiVoxels(const std::string& base_directory, 
                                       const Eigen::Vector3d& sensor_pos);
-    // 序列号管理
-    void resetFileSequenceNumber();
-    void setFileSequenceNumber(int sequence);
 
     // 新增：获取局部地图中所有被占据的、多分辨率栅格的状态
     void getLocalMapState(std::vector<multilayer::VoxelGridMsg>& occupied_cells) const;

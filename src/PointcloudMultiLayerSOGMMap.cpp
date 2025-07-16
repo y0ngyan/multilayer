@@ -965,7 +965,8 @@ VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
     // === 步骤 2: 球面投影中的距离区间计算 + 角度范围计算 ===
     double half_res = resolution / 2.0;
     double distance = center_camera.norm();
-    double radius = half_res * sqrt(3.0); // 体素对角线长度的一半
+    // double radius = half_res * sqrt(3.0); // 体素对角线长度的一半
+    double radius = half_res;
     // 计算体素的最小和最大距离（球面距离）
     double voxel_dist_min = std::max(0.0, distance - radius);
     double voxel_dist_max = distance + radius;
@@ -973,124 +974,154 @@ VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
     double min_azimuth, max_azimuth, min_elevation, max_elevation;
     computeAngularBounds(center_camera, distance, half_res, min_azimuth, max_azimuth, min_elevation, max_elevation);
     
-    // // 初始化距离和角度范围
-    // double voxel_dist_min = std::numeric_limits<double>::max();
-    // double voxel_dist_max = std::numeric_limits<double>::lowest();
-    // double min_azimuth = std::numeric_limits<double>::max();
-    // double max_azimuth = std::numeric_limits<double>::lowest();
-    // double min_elevation = std::numeric_limits<double>::max();
-    // double max_elevation = std::numeric_limits<double>::lowest();
-    
-    // bool any_vertex_in_front = false;
-    
-    // // 一次遍历8个顶点，同时计算距离范围和角度范围
-    // for (int i = 0; i < 8; ++i) {
-    //     Eigen::Vector3d vertex = voxel_center;
-    //     vertex.x() += (i & 1) ? half_res : -half_res;
-    //     vertex.y() += (i & 2) ? half_res : -half_res;
-    //     vertex.z() += (i & 4) ? half_res : -half_res;
-        
-    //     // 转换到相机坐标系
-    //     Eigen::Vector3d vertex_camera = R_W_2_C * vertex + T_W_2_C;
+    bool wrap_around = (min_azimuth > max_azimuth);
 
-    //     // 计算到传感器原点的欧几里得距离
-    //     double distance = vertex_camera.norm();
-    //     voxel_dist_min = std::min(voxel_dist_min, distance);
-    //     voxel_dist_max = std::max(voxel_dist_max, distance);
-        
-    //     // 同时计算该顶点的方位角和仰角
-    //     double azimuth, elevation;
-    //     cartesianToPolar(vertex_camera, azimuth, elevation);
-        
-    //     // 更新角度范围
-    //     min_azimuth = std::min(min_azimuth, azimuth);
-    //     max_azimuth = std::max(max_azimuth, azimuth);
-    //     min_elevation = std::min(min_elevation, elevation);
-    //     max_elevation = std::max(max_elevation, elevation);
-    // }
-    
-    // 如果没有顶点在相机前方，返回
-    // if (!any_vertex_in_front) {
-    //     return VoxelProjectionStatus::BEHIND_CAMERA;
-    // }
-    
-    // 处理方位角跨越±π边界的情况
-    if (max_azimuth - min_azimuth > M_PI) {
-        double azimuth_range_1 = max_azimuth - min_azimuth;
-        double azimuth_range_2 = (min_azimuth + 2*M_PI) - max_azimuth;
-        if (azimuth_range_2 < azimuth_range_1) {
-            std::swap(min_azimuth, max_azimuth);
-            max_azimuth += 2*M_PI;
+    DepthPatchStats tatal_stats = {};
+
+    if (wrap_around) {
+        // 第一次查询：从min_azimuth到+180
+        int min_u1, min_v1, max_u1, max_v1;
+        polarToPixel(min_azimuth, min_elevation, min_u1, min_v1);
+        polarToPixel(M_PI, max_elevation, max_u1, max_v1);
+
+        if (min_u1 > max_u1) std::swap(min_u1, max_u1);
+        if (min_v1 > max_v1) std::swap(min_v1, max_v1);
+
+        if (layer_type == LayerType::SUBVOXEL && 
+            (min_v1 < 0 || max_v1 >= depth_height_)) {
+            return VoxelProjectionStatus::OUT_OF_IMAGE;
         }
-    }
-    
-    // === 步骤 3: 转换为像素坐标 ===
-    int min_u, min_v, max_u, max_v;
-    polarToPixel(min_azimuth, min_elevation, min_u, min_v);
-    polarToPixel(max_azimuth, max_elevation, max_u, max_v);
-    
-    // 确保像素坐标顺序正确
-    if (min_u > max_u) std::swap(min_u, max_u);
-    if (min_v > max_v) std::swap(min_v, max_v);
-    
-    if (min_u >= max_u || min_v >= max_v) {
-        return VoxelProjectionStatus::OUT_OF_IMAGE;
-    }
 
-    if (layer_type == LayerType::SUBVOXEL && 
-        (min_u < 0 || max_u >= depth_width_ || 
-         min_v < 0 || max_v >= depth_height_)) {
-        return VoxelProjectionStatus::OUT_OF_IMAGE;
+        // 确保像素坐标在图像范围内
+        // min_u1 = std::max(0, std::min(min_u1, depth_width_ - 1));
+        // max_u1 = std::max(0, std::min(max_u1, depth_width_ - 1));
+        // min_v1 = std::max(0, std::min(min_v1, depth_height_ - 1));
+        // max_v1 = std::max(0, std::min(max_v1, depth_height_ - 1));
+
+        DepthPatchStats stats1 = getDepthPatchStats(depth_image, min_u1, max_u1, min_v1, max_v1, 
+                                                    voxel_dist_min, voxel_dist_max);
+
+        // 第二次查询：从-180到max_azimuth
+        int min_u2, min_v2, max_u2, max_v2;
+        polarToPixel(-M_PI, min_elevation, min_u2, min_v2);
+        polarToPixel(max_azimuth, max_elevation, max_u2, max_v2);
+
+        if (min_u2 > max_u2) std::swap(min_u2, max_u2);
+        if (min_v2 > max_v2) std::swap(min_v2, max_v2);
+
+        if (layer_type == LayerType::SUBVOXEL && 
+            (min_v2 < 0 || max_v2 >= depth_height_)) {
+            return VoxelProjectionStatus::OUT_OF_IMAGE;
+        }
+
+        // 确保像素坐标在图像范围内
+        // min_u2 = std::max(0, std::min(min_u2, depth_width_ - 1));
+        // max_u2 = std::max(0, std::min(max_u2, depth_width_ - 1));
+        // min_v2 = std::max(0, std::min(min_v2, depth_height_ - 1));
+        // max_v2 = std::max(0, std::min(max_v2, depth_height_ - 1));
+        
+        DepthPatchStats stats2 = getDepthPatchStats(depth_image, min_u2, max_u2, min_v2, max_v2, 
+                                                    voxel_dist_min, voxel_dist_max);
+
+        // 合并两个查询的统计信息
+        if (stats1.has_valid_data && stats2.has_valid_data) {
+            tatal_stats.valid_pixels = stats1.valid_pixels + stats2.valid_pixels;
+            tatal_stats.total_pixels = stats1.total_pixels + stats2.total_pixels;
+            tatal_stats.mean_depth = (stats1.mean_depth * stats1.total_pixels + 
+                                      stats2.mean_depth * stats2.total_pixels) / 
+                                      (stats1.total_pixels + stats2.total_pixels);
+            tatal_stats.std_dev = sqrt((stats1.std_dev * stats1.std_dev * stats1.total_pixels + 
+                                        stats2.std_dev * stats2.std_dev * stats2.total_pixels) / 
+                                        (stats1.total_pixels + stats2.total_pixels));
+            tatal_stats.pixels_in_voxel_ratio = (double)(stats1.valid_pixels + stats2.valid_pixels) / 
+                                                (double)(stats1.total_pixels + stats2.total_pixels);
+            int pixels_before = stats1.pixels_before_ratio * stats1.total_pixels + 
+                                stats2.pixels_before_ratio * stats2.total_pixels;
+            int pixels_after = stats1.pixels_after_ratio * stats1.total_pixels + 
+                               stats2.pixels_after_ratio * stats2.total_pixels;
+            tatal_stats.pixels_before_ratio = (double)pixels_before / 
+                                              (double)(stats1.total_pixels + stats2.total_pixels);
+            tatal_stats.pixels_after_ratio = (double)pixels_after / 
+                                             (double)(stats1.total_pixels + stats2.total_pixels);
+            tatal_stats.has_valid_data = true;
+        } else if (stats1.has_valid_data) {
+            tatal_stats = stats1;
+        } else if (stats2.has_valid_data) {
+            tatal_stats = stats2;
+        } else {
+            return VoxelProjectionStatus::NO_DATA;
+        }
+    } else {
+        // 单次查询：从min_azimuth到max_azimuth
+        int min_u, min_v, max_u, max_v;
+        polarToPixel(min_azimuth, min_elevation, min_u, min_v);
+        polarToPixel(max_azimuth, max_elevation, max_u, max_v);
+
+        if (min_u > max_u) std::swap(min_u, max_u);
+        if (min_v > max_v) std::swap(min_v, max_v);
+
+        if (layer_type == LayerType::SUBVOXEL && 
+            (min_u < 0 || max_u >= depth_width_ || 
+             min_v < 0 || max_v >= depth_height_)) {
+            return VoxelProjectionStatus::OUT_OF_IMAGE;
+        }
+
+        min_u = std::max(0, std::min(min_u, depth_width_ - 1));
+        max_u = std::max(0, std::min(max_u, depth_width_ - 1));
+        min_v = std::max(0, std::min(min_v, depth_height_ - 1));
+        max_v = std::max(0, std::min(max_v, depth_height_ - 1));
+
+        tatal_stats = getDepthPatchStats(depth_image, min_u, max_u, min_v, max_v, 
+                                         voxel_dist_min, voxel_dist_max);
     }
-
-    // 限制像素坐标在深度图尺寸内
-    min_u = std::max(0, std::min(min_u, depth_width_ - 1));
-    max_u = std::max(0, std::min(max_u, depth_width_ - 1));
-    min_v = std::max(0, std::min(min_v, depth_height_ - 1));
-    max_v = std::max(0, std::min(max_v, depth_height_ - 1));
-
-    // === 步骤 4: 获取传感器深度区间和统计信息 ===
-    // 使用球面距离区间，而不是Z方向深度区间
-    DepthPatchStats stats = getDepthPatchStats(depth_image, min_u, max_u, min_v, max_v, 
-                                              voxel_dist_min, voxel_dist_max);
 
     // if (layer_type == LayerType::SUBVOXEL && 
     //     center_camera.x() < 2) {
     //     ROS_INFO_STREAM("voxel center" << voxel_center.transpose() 
     //                  << " voxel dist min: " << voxel_dist_min 
     //                  << " voxel dist max: " << voxel_dist_max
-    //                  << "mean_depth" << stats.mean_depth
-    //                  << "valid pixels: " << stats.valid_pixels
-    //                  << "total pixels: " << stats.total_pixels);
+    //                  << "mean_depth" << tatal_stats.mean_depth
+    //                  << "valid pixels: " << tatal_stats.valid_pixels
+    //                  << "total pixels: " << tatal_stats.total_pixels);
     // }
 
-    if (!stats.has_valid_data || stats.total_pixels == 0) {
+    if (!tatal_stats.has_valid_data || tatal_stats.total_pixels == 0) {
         return VoxelProjectionStatus::NO_DATA;
     }
 
+    if (tatal_stats.valid_pixels == 0) {
+        if (tatal_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
+            return VoxelProjectionStatus::OCCLUDED;
+        }
+        else if (tatal_stats.pixels_after_ratio >= free_ratio_threshold_) {
+            return VoxelProjectionStatus::FREE;
+        }
+        else return VoxelProjectionStatus::NO_VALID_DATA;
+    }
+
+    double adaptive_ratio = getAdaptiveValidRatio(distance, tatal_stats.std_dev);
+    double final_valid_ratio = valid_ratio * adaptive_ratio;
+
+    if (tatal_stats.pixels_in_voxel_ratio < final_valid_ratio) {
+        if (tatal_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
+            return VoxelProjectionStatus::OCCLUDED;
+        }
+        else if (tatal_stats.pixels_after_ratio >= free_ratio_threshold_) {
+            return VoxelProjectionStatus::FREE;
+        }
+        else return VoxelProjectionStatus::LESS_VALID_DATA;
+    }
+
     // 基于比例的遮挡和空闲判断（性能优化的核心）
-    if (stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
+    if (tatal_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
         return VoxelProjectionStatus::OCCLUDED;
     }
 
-    if (stats.pixels_after_ratio >= free_ratio_threshold_) {
+    if (tatal_stats.pixels_after_ratio >= free_ratio_threshold_) {
         return VoxelProjectionStatus::FREE;
     }
 
-    if (stats.valid_pixels == 0) {
-        return VoxelProjectionStatus::NO_VALID_DATA;
-    }
-    
-    // === 步骤 5: 计算自适应有效比率 ===
-    double adaptive_ratio = getAdaptiveValidRatio(distance, stats.std_dev);
-    double final_valid_ratio = valid_ratio * adaptive_ratio;
-
-    // === 步骤 6: 判断匹配状态 ===
-    if (stats.pixels_in_voxel_ratio < final_valid_ratio) {
-        return VoxelProjectionStatus::LESS_VALID_DATA;
-    }
-
-    if (stats.pixels_in_voxel_ratio > 0) {
+    if (tatal_stats.pixels_in_voxel_ratio >= final_valid_ratio) {
         // ROS_INFO_STREAM("voxel center" << voxel_center.transpose() 
         //              << " voxel dist min: " << voxel_dist_min 
         //              << " voxel dist max: " << voxel_dist_max
@@ -1659,7 +1690,14 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                     block_status = projectVoxelOnce(depth_image, R_W_2_C, T_W_2_C, 
                                                     block_center, LayerType::BLOCK, block_res_, 
                                                     MIN_VALID_RATIO_BLOCK_, depth_threshold_block_);
-                    if (block_status != VoxelProjectionStatus::MATCHED) {
+                    // if (block_status != VoxelProjectionStatus::MATCHED) {
+                    //     should_continue = true;
+                    // }
+                    if (block_status == VoxelProjectionStatus::FREE ||
+                        block_status == VoxelProjectionStatus::OCCLUDED ||
+                        block_status == VoxelProjectionStatus::NO_DATA || 
+                        block_status == VoxelProjectionStatus::NO_VALID_DATA ||
+                        block_status == VoxelProjectionStatus::NOT_MATCHED) {
                         should_continue = true;
                     }
                 }
@@ -1700,14 +1738,23 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                         continue;
                     }
                     
-                    // 执行层级切换（这个函数内部可能需要进一步优化）
-                    switchLayerWithProject(block_idx, T_C_2_W, depth_image, R_W_2_C, T_W_2_C);
-                    
-                    // 重新获取块引用
-                    block = blocks_[block_idx];
-                    if (block == nullptr) {
-                        continue;
+                    bool need_switch = true;
+                    if (block->layer_ == LayerType::SUBVOXEL) {
+                        // 如果是块级别，直接跳过
+                        need_switch = false;
                     }
+                    
+                    if (need_switch) {
+                        // 执行层级切换（这个函数内部可能需要进一步优化）
+                        switchLayerWithProject(block_idx, T_C_2_W, depth_image, R_W_2_C, T_W_2_C);
+                        
+                        // 重新获取块引用
+                        block = blocks_[block_idx];
+                        if (block == nullptr) {
+                            continue;
+                        }
+                    }
+                    
                 }
                 
                 // 无锁区域：准备体素/子体素的投影计算
@@ -1744,7 +1791,12 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                                                                                 voxel_center, LayerType::VOXEL, voxel_res_, 
                                                                                 MIN_VALID_RATIO_VOXEL_, depth_threshold_voxel_);
                             
-                            if (voxel_status != VoxelProjectionStatus::OUT_OF_IMAGE) {
+                            // if (voxel_status != VoxelProjectionStatus::OUT_OF_IMAGE) {
+                            if (voxel_status == VoxelProjectionStatus::MATCHED || 
+                                voxel_status == VoxelProjectionStatus::LESS_VALID_DATA ||
+                                voxel_status == VoxelProjectionStatus::OUT_OF_IMAGE ||
+                                voxel_status == VoxelProjectionStatus::FREE ||
+                                voxel_status == VoxelProjectionStatus::NOT_MATCHED) {
                                 for (int subvox_idx = 0; subvox_idx < voxel->subvoxel_values_.size(); ++subvox_idx) {
                                     Eigen::Vector3i subvoxel_grid_idx = localLinearToSubVoxelIdx(subvox_idx, voxel_grid_idx);
                                     Eigen::Vector3d subvoxel_center;
@@ -2116,8 +2168,8 @@ void PCSOGMMap::polarToPixel(double azimuth, double elevation, int& u, int& v) c
     v = rad2idx(elevation, false); // 垂直方向
     
     // 确保像素坐标在有效范围内
-    u = std::max(0, std::min(u, depth_width_ - 1));
-    v = std::max(0, std::min(v, depth_height_ - 1));
+    // u = std::max(0, std::min(u, depth_width_ - 1));
+    // v = std::max(0, std::min(v, depth_height_ - 1));
 }
 
 int PCSOGMMap::rad2idx(double rad, bool is_horizontal) const {
@@ -2982,64 +3034,6 @@ bool PCSOGMMap::createDirectoryIfNotExists(const std::string& path) {
     return true;
 }
 
-void PCSOGMMap::precomputeDepthIntegralImage(const cv::Mat &depth_image) {
-    // 1. 构建深度图金字塔
-    buildDepthPyramid(depth_image);
-    
-    // 2. 只为原始深度图构建积分图像
-    depth_integral_.create(depth_image.rows+1, depth_image.cols+1, CV_64F);
-    depth_squared_integral_.create(depth_image.rows+1, depth_image.cols+1, CV_64F);
-    depth_valid_count_.create(depth_image.rows+1, depth_image.cols+1, CV_32S);
-    
-    // 初始化第一行和第一列为0
-    for(int x = 0; x <= depth_image.cols; ++x) {
-        depth_integral_.at<double>(0, x) = 0;
-        depth_squared_integral_.at<double>(0, x) = 0;
-        depth_valid_count_.at<int>(0, x) = 0;
-    }
-    for(int y = 1; y <= depth_image.rows; ++y) {
-        depth_integral_.at<double>(y, 0) = 0;
-        depth_squared_integral_.at<double>(y, 0) = 0;
-        depth_valid_count_.at<int>(y, 0) = 0;
-    }
-    
-    // 计算积分图像
-    for(int y = 0; y < depth_image.rows; ++y) {
-        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(y);
-        
-        for(int x = 0; x < depth_image.cols; ++x) {
-            double pixel_depth = static_cast<double>(row_ptr[x]) * inv_depth_scaling_factor_;
-            
-            // 当前像素的值
-            double curr_sum = 0;
-            double curr_sum_squared = 0;
-            int curr_count = 0;
-            
-            // 检查是否为有效深度
-            if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
-                curr_sum = pixel_depth;
-                curr_sum_squared = pixel_depth * pixel_depth;
-                curr_count = 1;
-            }
-            
-            // 更新积分图像
-            depth_integral_.at<double>(y+1, x+1) = depth_integral_.at<double>(y, x+1) + 
-                                                  depth_integral_.at<double>(y+1, x) - 
-                                                  depth_integral_.at<double>(y, x) + curr_sum;
-            
-            depth_squared_integral_.at<double>(y+1, x+1) = depth_squared_integral_.at<double>(y, x+1) + 
-                                                          depth_squared_integral_.at<double>(y+1, x) - 
-                                                          depth_squared_integral_.at<double>(y, x) + curr_sum_squared;
-            
-            depth_valid_count_.at<int>(y+1, x+1) = depth_valid_count_.at<int>(y, x+1) + 
-                                                  depth_valid_count_.at<int>(y+1, x) - 
-                                                  depth_valid_count_.at<int>(y, x) + curr_count;
-        }
-    }
-    
-    integral_images_ready_ = true;
-}
-
 void PCSOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
     depth_pyramid_.clear();
     
@@ -3077,8 +3071,56 @@ void PCSOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
 }
 
 
+// void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
+//     dst.create(dst_height, dst_width, CV_32FC1);
+    
+//     double scale_x = static_cast<double>(src.cols) / dst_width;
+//     double scale_y = static_cast<double>(src.rows) / dst_height;
+    
+//     for (int y = 0; y < dst_height; ++y) {
+//         uint16_t* dst_row = dst.ptr<uint16_t>(y);
+        
+//         for (int x = 0; x < dst_width; ++x) {
+//             // 计算源图像中对应的区域
+//             int src_x_start = static_cast<int>(x * scale_x);
+//             int src_x_end = static_cast<int>((x + 1) * scale_x);
+//             int src_y_start = static_cast<int>(y * scale_y);
+//             int src_y_end = static_cast<int>((y + 1) * scale_y);
+            
+//             // 确保边界安全
+//             src_x_end = std::min(src_x_end, src.cols);
+//             src_y_end = std::min(src_y_end, src.rows);
+            
+//             // 计算区域内有效深度值的均值
+//             double sum = 0.0;
+//             int count = 0;
+            
+//             for (int sy = src_y_start; sy < src_y_end; ++sy) {
+//                 // const uint16_t* src_row = src.ptr<uint16_t>(sy);
+//                 const float* src_row = src.ptr<float>(sy);
+//                 for (int sx = src_x_start; sx < src_x_end; ++sx) {
+//                     double depth = static_cast<double>(src_row[sx]);
+                    
+//                     if (depth > depth_mindist_ && depth < depth_maxdist_) {
+//                         // sum += depth_val;
+//                         sum += depth;
+//                         count++;
+//                     }
+//                 }
+//             }
+            
+//             if (count > 0) {
+//                 double avg_depth = sum / count;
+//                 dst.at<float>(y, x) = static_cast<float>(avg_depth);
+//             } else {
+//                 dst.at<float>(y, x) = -1.0f;  // 无效值标记
+//             }
+//         }
+//     }
+// }
+
 void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
-    dst.create(dst_height, dst_width, CV_32FC1);
+    dst.create(dst_height, dst_width, CV_16U);
     
     double scale_x = static_cast<double>(src.cols) / dst_width;
     double scale_y = static_cast<double>(src.rows) / dst_height;
@@ -3097,29 +3139,31 @@ void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, 
             src_x_end = std::min(src_x_end, src.cols);
             src_y_end = std::min(src_y_end, src.rows);
             
-            // 计算区域内有效深度值的均值
-            double sum = 0.0;
-            int count = 0;
+            // 使用最小池化：寻找区域内的最小有效深度值
+            uint16_t min_depth_val = 0;
+            bool found_valid = false;
             
             for (int sy = src_y_start; sy < src_y_end; ++sy) {
-                // const uint16_t* src_row = src.ptr<uint16_t>(sy);
-                const float* src_row = src.ptr<float>(sy);
+                const uint16_t* src_row = src.ptr<uint16_t>(sy);
                 for (int sx = src_x_start; sx < src_x_end; ++sx) {
-                    double depth = static_cast<double>(src_row[sx]);
+                    uint16_t depth_val = src_row[sx];
+                    double depth = static_cast<double>(depth_val) * inv_depth_scaling_factor_;
                     
+                    // 检查是否为有效深度值
                     if (depth > depth_mindist_ && depth < depth_maxdist_) {
-                        // sum += depth_val;
-                        sum += depth;
-                        count++;
+                        if (!found_valid || depth_val < min_depth_val) {
+                            min_depth_val = depth_val;
+                            found_valid = true;
+                        }
                     }
                 }
             }
             
-            if (count > 0) {
-                double avg_depth = sum / count;
-                dst.at<float>(y, x) = static_cast<float>(avg_depth);
+            // 如果区域内有有效深度值，使用最小值；否则设为0
+            if (found_valid) {
+                dst_row[x] = min_depth_val;
             } else {
-                dst.at<float>(y, x) = -1.0f;  // 无效值标记
+                dst_row[x] = 0;
             }
         }
     }

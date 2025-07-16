@@ -276,10 +276,11 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(map_mutex_);
-        map_.processDepthImageOnce(camData_.depth_image);
-    }
+    // {
+    //     std::lock_guard<std::mutex> lock(map_mutex_);
+    //     map_.processDepthImageOnce(camData_.depth_image);
+    // }
+
     t2 = ros::Time::now();
     double current_time_ms = (t2 - t1).toSec() * 1000.0;
     total_time += current_time_ms;
