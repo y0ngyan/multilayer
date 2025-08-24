@@ -21,8 +21,8 @@ OccMap:
   map_z: 40 # (unit: m)
   voxel_depth: 2
   block_depth: 3
-  near_distance_threshold: 30
-  far_distance_threshold: 35
+  near_distance_threshold: 10
+  far_distance_threshold: 20
 
   min_valid_ratio_sub: 0.5
   min_valid_ratio_voxel: 0.2
@@ -44,9 +44,9 @@ OccMap:
   depth_threshold_block: 0.0            # 体素z距离与体素平均值距离比较阈值
 
   # 金字塔相关参数
-  pyramid_area_threshold_level0: 256    # 第0层投影面积阈值
-  pyramid_area_threshold_level1: 512   # 第1层投影面积阈值  
-  pyramid_area_threshold_level2: 1024  # 第2层投影面积阈值
+  pyramid_area_threshold_level0: 64    # 第0层投影面积阈值
+  pyramid_area_threshold_level1: 256   # 第1层投影面积阈值  
+  pyramid_area_threshold_level2: 512  # 第2层投影面积阈值
   pyramid_area_threshold_level3: 4096  # 第3层投影面积阈值
 
   min_width_pixels: 32  # 最小宽度像素数
@@ -102,20 +102,28 @@ DepthCamera:
   # cy: 239.5
 
   # 仿真
-  # height: 480
-  # width: 640
-  # fx: 554.3826904296875
-  # fy: 554.3826904296875
-  # cx: 320.0
-  # cy: 240.0
+  height: 480
+  width: 640
+  fx: 554.3826904296875
+  fy: 554.3826904296875
+  cx: 320.0
+  cy: 240.0
+
+  # avia
+  # height: 386
+  # width: 352
+  # fx: 250.0
+  # fy: 250.0
+  # cx: 176.0
+  # cy: 193.0
 
   # uhuman
-  height: 480
-  width: 720
-  fx: 415.69219381653056
-  fy: 415.69219381653056
-  cx: 360.0
-  cy: 240.0
+  # height: 480
+  # width: 720
+  # fx: 415.69219381653056
+  # fy: 415.69219381653056
+  # cx: 360.0
+  # cy: 240.0
 
   k_depth_scaling_factor: 1000
   depth_maxdist: 40.0

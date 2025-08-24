@@ -154,8 +154,10 @@ struct SubVoxelProjectionResult {
 
 // 返回一个包含统计结果的结构体，更清晰
 struct DepthPatchStats {
+    int pyramid_level = -1;                  // 金字塔层级   
     bool has_valid_data = false;
-    int total_pixels = 0;                    // 总像素数量
+    int projection_area = 0;                 // 投影区域面积体素
+    int total_pixels = 0;                    // 采样总像素数量
     int valid_pixels = 0;                    // 体素范围内的像素数量
     double pixels_before_ratio = 0.0;        // 体素前方像素占总像素的比例
     double pixels_after_ratio = 0.0;         // 体素后方像素占总像素的比例
@@ -297,8 +299,12 @@ private:
     double occlusion_ratio_threshold_ = 0.95;  // 遮挡判断阈值（95%）
     double free_ratio_threshold_ = 0.95;       // 自由判断阈值（95%）
 
+    int min_sample_pixels_ = 9; // 最小采样像素数，避免过少采样导致的误判
+    double max_std_dev_ = 2.0; // 最大标准差阈值，避免过大标准差导致的误判
+
     DepthPyramid depth_pyramid_;
     bool pyramid_ready_ = false;
+    int upscale_factor_[4] = {1, 2, 4, 8}; // 每层的上采样因子
 
     // 金字塔相关的阈值
     int pyramid_area_threshold_[4] = {64, 256, 1024, 4096}; // 每层的投影面积阈值

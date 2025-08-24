@@ -11,11 +11,17 @@
         <!-- <remap from="/odom" to="/pose"/>
         <remap from="/depth" to="/camera/depth/image"/> -->
 
-        <!-- <remap from="/odom" to="/mavros/local_position/odom"/>
-        <remap from="/depth" to="/realsense_plugin/camera/depth/image_raw"/> -->
+        <remap from="/odom" to="/mavros/local_position/odom"/>
+        <remap from="/depth" to="/realsense_plugin/camera/depth/image_raw"/>
 
-        <remap from="/odom" to="/tesse/odom"/>
-        <remap from="/depth" to="/tesse/depth_cam/mono/image_raw"/>
+        <!-- <remap from="/odom" to="/tesse/odom"/>
+        <remap from="/depth" to="/tesse/depth_cam/mono/image_raw"/> -->
+
+         <!-- <remap from="/odom" to="/odom"/>
+        <remap from="/depth" to="/camera/depth/image_raw"/> -->
+
+        <!-- <remap from="/odom" to="/quad_0/lidar_slam/odom"/>
+        <remap from="/depth" to="/quad_0/lidar_slam/depth_img"/> -->
 
         <param name="frame_id" value="map" type="string"/>
         <param name="child_frame_id" value="base_link" type="string"/>

@@ -1,6 +1,8 @@
 #include <iostream>
 #include <memory>
 #include <cmath>
+#include <thread>
+#include <mutex>
 #include <Eigen/Eigen>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -185,10 +187,20 @@ void publishSlideGlobalOccMap()
 void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg, 
                            const nav_msgs::OdometryConstPtr &odom)
 {
+    std::cout << "[DEBUG] ========== pointCloudOdomCallback START ==========" << std::endl;
+    std::cout << "[DEBUG] Cloud message - frame_id: " << cloud_msg->header.frame_id 
+              << ", width: " << cloud_msg->width 
+              << ", height: " << cloud_msg->height 
+              << ", is_dense: " << (cloud_msg->is_dense ? "true" : "false") << std::endl;
+    
     // 从里程计数据中提取相机的位置和姿态
     camData_.camera_pos(0) = odom->pose.pose.position.x;
     camData_.camera_pos(1) = odom->pose.pose.position.y;
     camData_.camera_pos(2) = odom->pose.pose.position.z;
+    
+    std::cout << "[DEBUG] Camera position: (" << camData_.camera_pos(0) 
+              << ", " << camData_.camera_pos(1) 
+              << ", " << camData_.camera_pos(2) << ")" << std::endl;
 
     // 计算相机/传感器在世界坐标系下的位姿
     camData_.camera_q = Eigen::Quaterniond(odom->pose.pose.orientation.w, odom->pose.pose.orientation.x,
@@ -217,6 +229,24 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
     // 将ROS消息转换为PCL点云
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_pcl(new pcl::PointCloud<pcl::PointXYZ>);
     pcl::fromROSMsg(*cloud_msg, *cloud_pcl);
+    
+    std::cout << "[DEBUG] PCL cloud size: " << cloud_pcl->points.size() << " points" << std::endl;
+    
+    // 检查前几个点的有效性
+    int valid_points = 0;
+    int invalid_points = 0;
+    for (size_t i = 0; i < std::min((size_t)10, cloud_pcl->points.size()); ++i) {
+        const auto& point = cloud_pcl->points[i];
+        if (std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z)) {
+            valid_points++;
+            if (i < 3) {
+                std::cout << "[DEBUG] Point " << i << ": (" << point.x << ", " << point.y << ", " << point.z << ")" << std::endl;
+            }
+        } else {
+            invalid_points++;
+        }
+    }
+    std::cout << "[DEBUG] First 10 points: " << valid_points << " valid, " << invalid_points << " invalid" << std::endl;
 
     static int frame_count = 0;
     static double total_time = 0.0;
@@ -226,11 +256,32 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
 
     // --- 核心逻辑替换: 使用球面投影生成深度图 ---
     // 调用转换器，输入传感器坐标系下的点云，输出球面投影深度图 (CV_32FC1)
-    cv::Mat depth_map_32f = g_pointcloud_converter.update(*cloud_pcl);
-
-    // 为了兼容地图更新模块，将深度图转换为16位格式
-    // depth_map_32f.convertTo(camData_.depth_image, CV_16UC1, camData_.k_depth_scaling_factor);
-    depth_map_32f.copyTo(camData_.depth_image);
+    std::cout << "[DEBUG] Starting spherical projection conversion..." << std::endl;
+    
+    cv::Mat depth_map_32f; // 将变量声明移到try块外
+    try {
+        depth_map_32f = g_pointcloud_converter.update(*cloud_pcl);
+        std::cout << "[DEBUG] Depth map generated successfully - size: " << depth_map_32f.rows 
+                  << "x" << depth_map_32f.cols << ", type: " << depth_map_32f.type() << std::endl;
+        
+        // 检查深度图的基本统计信息
+        double min_val, max_val;
+        cv::minMaxLoc(depth_map_32f, &min_val, &max_val);
+        std::cout << "[DEBUG] Depth range: [" << min_val << ", " << max_val << "]" << std::endl;
+        
+        // 为了兼容地图更新模块，将深度图转换为16位格式
+        // depth_map_32f.convertTo(camData_.depth_image, CV_16UC1, camData_.k_depth_scaling_factor);
+        depth_map_32f.copyTo(camData_.depth_image);
+        
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Exception during spherical projection: " << e.what() << std::endl;
+        std::cout << "[DEBUG] ========== pointCloudOdomCallback FAILED ==========" << std::endl;
+        return;
+    } catch (...) {
+        std::cerr << "[ERROR] Unknown exception during spherical projection!" << std::endl;
+        std::cout << "[DEBUG] ========== pointCloudOdomCallback FAILED ==========" << std::endl;
+        return;
+    }
     // --- 核心逻辑替换结束 ---
 
     // 发布生成的深度图用于调试
@@ -247,10 +298,18 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
     local_map_boundary_min_ = camData_.camera_pos;
 
     // 处理点云数据，生成世界坐标系下的击中点
+    std::cout << "[DEBUG] Processing point cloud for hit/miss points..." << std::endl;
+    
+    int hit_points = 0;
+    int miss_points = 0;
+    // 移除重复的invalid_points声明，使用之前的
+    
     for (const auto& point : cloud_pcl->points)
     {
-        if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z))
+        if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) {
+            invalid_points++;
             continue;
+        }
 
         Eigen::Vector3d pt_c(point.x, point.y, point.z);
         double distance = pt_c.norm();
@@ -259,6 +318,7 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
         {
             Eigen::Vector3d pt_w = camData_.R_PC_2_W * pt_c + camData_.T_PC_2_W;
             camData_.ptws_hit.points.emplace_back(pt_w(0), pt_w(1), pt_w(2));
+            hit_points++;
 
             // 更新局部地图边界
             local_map_boundary_max_(0) = std::max(local_map_boundary_max_(0), pt_w(0));
@@ -273,13 +333,29 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
             // 如果点不在有效范围内，则将其添加到未击中点云中
             Eigen::Vector3d pt_w = camData_.R_PC_2_W * pt_c + camData_.T_PC_2_W;
             camData_.ptws_miss.points.emplace_back(pt_w(0), pt_w(1), pt_w(2));
+            miss_points++;
         }
     }
+    
+    std::cout << "[DEBUG] Point processing results: " << hit_points << " hit, " 
+              << miss_points << " miss, " << invalid_points << " invalid" << std::endl;
 
-    // {
-    //     std::lock_guard<std::mutex> lock(map_mutex_);
-    //     map_.processDepthImageOnce(camData_.depth_image);
-    // }
+    {
+        std::cout << "[DEBUG] Processing depth image with map..." << std::endl;
+        std::lock_guard<std::mutex> lock(map_mutex_);
+        try {
+            map_.processDepthImageOnce(camData_.depth_image);
+            std::cout << "[DEBUG] Map processDepthImageOnce completed successfully" << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << "[ERROR] Exception in processDepthImageOnce: " << e.what() << std::endl;
+            std::cout << "[DEBUG] ========== pointCloudOdomCallback FAILED ==========" << std::endl;
+            return;
+        } catch (...) {
+            std::cerr << "[ERROR] Unknown exception in processDepthImageOnce!" << std::endl;
+            std::cout << "[DEBUG] ========== pointCloudOdomCallback FAILED ==========" << std::endl;
+            return;
+        }
+    }
 
     t2 = ros::Time::now();
     double current_time_ms = (t2 - t1).toSec() * 1000.0;
@@ -291,6 +367,7 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
     }
 
     depth_need_update_ = true;
+    std::cout << "[DEBUG] ========== pointCloudOdomCallback END ==========" << std::endl;
 }
 
 void updateMapCallback(const ros::TimerEvent &)
@@ -299,20 +376,47 @@ void updateMapCallback(const ros::TimerEvent &)
     static double occ_all_t = 0;
     static double occ_max_t = 0;
 
-    if (depth_need_update_ != true)
+    std::cout << "[DEBUG-TIMER] ========== updateMapCallback START ==========" << std::endl;
+    std::cout << "[DEBUG-TIMER] Thread ID: " << std::this_thread::get_id() << std::endl;
+
+    if (depth_need_update_ != true) {
+        std::cout << "[DEBUG-TIMER] No depth update needed, returning" << std::endl;
         return;
+    }
+
+    std::cout << "[DEBUG-TIMER] Starting map update process..." << std::endl;
+    std::cout << "[DEBUG-TIMER] Hit points: " << camData_.ptws_hit.points.size() 
+              << ", Miss points: " << camData_.ptws_miss.points.size() << std::endl;
+    std::cout << "[DEBUG-TIMER] Depth image size: " << camData_.depth_image.rows 
+              << "x" << camData_.depth_image.cols 
+              << ", type: " << camData_.depth_image.type() << std::endl;
 
     ros::Time t1 = ros::Time::now();
     {
+        std::cout << "[DEBUG-TIMER] Acquiring map mutex lock..." << std::endl;
         std::lock_guard<std::mutex> lock(map_mutex_);
-        // 注意：map_.update 接收的是新的球面深度图
-        map_.update(&camData_.ptws_hit, &camData_.ptws_miss, camData_.depth_image, camData_.R_C_2_W, camData_.T_C_2_W, camData_.camera_pos);
+        std::cout << "[DEBUG-TIMER] Map mutex acquired, calling map_.update()..." << std::endl;
+        
+        try {
+            // 注意：map_.update 接收的是新的球面深度图
+            map_.update(&camData_.ptws_hit, &camData_.ptws_miss, camData_.depth_image, camData_.R_C_2_W, camData_.T_C_2_W, camData_.camera_pos);
+            std::cout << "[DEBUG-TIMER] map_.update() completed successfully" << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << "[ERROR-TIMER] Exception in map_.update(): " << e.what() << std::endl;
+            return;
+        } catch (...) {
+            std::cerr << "[ERROR-TIMER] Unknown exception in map_.update()!" << std::endl;
+            return;
+        }
+        std::cout << "[DEBUG-TIMER] Map mutex will be released..." << std::endl;
     }
+    std::cout << "[DEBUG-TIMER] Map mutex released" << std::endl;
     ros::Time t2 = ros::Time::now();
     
     local_map_boundary_min_ = camData_.camera_pos;
     local_map_boundary_max_ = camData_.camera_pos;
 
+    std::cout << "[DEBUG-TIMER] Publishing visualization markers..." << std::endl;
     publishLocalUpdateRange();
     publishSlideGlobalGridMapRange();
 
@@ -328,24 +432,54 @@ void updateMapCallback(const ros::TimerEvent &)
         std::cout << "[Occupancy] "
                   << "max time: " << occ_max_t << ", average time: " << occ_all_t / update_num << ", time: " << (t2 - t1).toSec() * 1000.0 << std::endl;
     }
+    
+    std::cout << "[DEBUG-TIMER] Update " << update_num << " completed in " << (t2 - t1).toSec() * 1000.0 << "ms" << std::endl;
+    std::cout << "[DEBUG-TIMER] ========== updateMapCallback END ==========" << std::endl;
 }
 
 void visualizeMapCallback(const ros::TimerEvent &)
 {
-    if (local_map_state_pub_.getNumSubscribers() == 0)
+    std::cout << "[DEBUG-VIS] ========== visualizeMapCallback START ==========" << std::endl;
+    std::cout << "[DEBUG-VIS] Thread ID: " << std::this_thread::get_id() << std::endl;
+    
+    if (local_map_state_pub_.getNumSubscribers() == 0) {
+        std::cout << "[DEBUG-VIS] No subscribers, skipping visualization" << std::endl;
         return;
+    }
+    
+    std::cout << "[DEBUG-VIS] " << local_map_state_pub_.getNumSubscribers() << " subscribers found" << std::endl;
     multilayer::VoxelGridMsgArray state_msg;
     ros::Time t1 = ros::Time::now();
     {
+        std::cout << "[DEBUG-VIS] Acquiring map mutex lock for visualization..." << std::endl;
         std::lock_guard<std::mutex> lock(map_mutex_);
-        map_.getLocalMapState(state_msg.voxels);
+        std::cout << "[DEBUG-VIS] Map mutex acquired, getting local map state..." << std::endl;
+        try {
+            map_.getLocalMapState(state_msg.voxels);
+            std::cout << "[DEBUG-VIS] Got " << state_msg.voxels.size() << " voxels from local map state" << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << "[ERROR-VIS] Exception in getLocalMapState: " << e.what() << std::endl;
+            return;
+        } catch (...) {
+            std::cerr << "[ERROR-VIS] Unknown exception in getLocalMapState!" << std::endl;
+            return;
+        }
+        std::cout << "[DEBUG-VIS] Map mutex will be released..." << std::endl;
     }
+    std::cout << "[DEBUG-VIS] Map mutex released" << std::endl;
     ros::Time t2 = ros::Time::now();
-    if (state_msg.voxels.empty())
+    
+    if (state_msg.voxels.empty()) {
+        std::cout << "[DEBUG-VIS] No voxels to publish, returning" << std::endl;
         return;
+    }
+    
     state_msg.header.frame_id = frame_id_;
     state_msg.header.stamp = ros::Time::now();
+    std::cout << "[DEBUG-VIS] Publishing " << state_msg.voxels.size() << " voxels" << std::endl;
     local_map_state_pub_.publish(state_msg);
+    std::cout << "[DEBUG-VIS] Visualization completed in " << (t2 - t1).toSec() * 1000.0 << "ms" << std::endl;
+    std::cout << "[DEBUG-VIS] ========== visualizeMapCallback END ==========" << std::endl;
 }
 
 /**
@@ -354,6 +488,9 @@ void visualizeMapCallback(const ros::TimerEvent &)
  */
 void setLidarConverterParams(const std::string& filename)
 {
+    std::cout << "[DEBUG] ========== setLidarConverterParams START ==========" << std::endl;
+    std::cout << "[DEBUG] Loading parameters from: " << filename << std::endl;
+    
     cv::FileStorage fs(filename, cv::FileStorage::READ);
     if (!fs.isOpened())
     {
@@ -445,9 +582,26 @@ void setLidarConverterParams(const std::string& filename)
     }
     
     // 初始化球面投影转换器
-    g_pointcloud_converter.init(fov_theta_range_deg, fov_phi_range_deg, 
-                               sensor_res_hor_deg, sensor_res_vert_deg, fov_depth);
-    std::cout << "[Converter INIT] Spherical projection converter initialized." << std::endl;
+    std::cout << "[DEBUG] Initializing spherical converter with parameters:" << std::endl;
+    std::cout << "[DEBUG] - fov_theta_range: [" << fov_theta_range_deg[0] << ", " << fov_theta_range_deg[1] << "]" << std::endl;
+    std::cout << "[DEBUG] - fov_phi_range: [" << fov_phi_range_deg[0] << ", " << fov_phi_range_deg[1] << "]" << std::endl;
+    std::cout << "[DEBUG] - sensor_res_hor: " << sensor_res_hor_deg[0] << std::endl;
+    std::cout << "[DEBUG] - sensor_res_vert: " << sensor_res_vert_deg[0] << std::endl;
+    std::cout << "[DEBUG] - fov_depth: " << fov_depth << std::endl;
+    
+    try {
+        g_pointcloud_converter.init(fov_theta_range_deg, fov_phi_range_deg, 
+                                   sensor_res_hor_deg, sensor_res_vert_deg, fov_depth);
+        std::cout << "[Converter INIT] Spherical projection converter initialized successfully." << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Exception during converter initialization: " << e.what() << std::endl;
+        ros::shutdown();
+        return;
+    } catch (...) {
+        std::cerr << "[ERROR] Unknown exception during converter initialization!" << std::endl;
+        ros::shutdown();
+        return;
+    }
 
     // --- 读取系统其余部分所需的参数 ---
     camData_.depth_maxdist = fov_depth;
@@ -517,14 +671,19 @@ void setLidarConverterParams(const std::string& filename)
     std::cout << "[Param INIT] FOV phi: [" << fov_phi_range_deg[0] << ", " << fov_phi_range_deg[1] << "] deg" << std::endl;
     std::cout << "[Param INIT] Resolution hor: " << sensor_res_hor_deg[0] << " deg, vert: " << sensor_res_vert_deg[0] << " deg" << std::endl;
     std::cout << "[Param INIT] depth_mindist: " << camData_.depth_mindist << ", depth_maxdist: " << camData_.depth_maxdist << std::endl;
+    std::cout << "[DEBUG] ========== setLidarConverterParams END ==========" << std::endl;
 
     fs.release();
 }
 
 int main(int argc, char **argv)
 {
+    std::cout << "[DEBUG] ========== MAIN START ==========" << std::endl;
+    
     ros::init(argc, argv, "sogm_map");
     ros::NodeHandle node("~");
+    
+    std::cout << "[DEBUG] ROS node initialized" << std::endl;
 
     node.param<std::string>("frame_id", frame_id_, "map");
     node.param<std::string>("child_frame_id", child_frame_id_, "base_link");
@@ -533,28 +692,45 @@ int main(int argc, char **argv)
     node.param<std::string>("paramfile/path", filename, "config.yaml");
     std::cout << "parameter file: " << filename << std::endl;
     
-    map_.init(filename);
+    std::cout << "[DEBUG] Initializing map..." << std::endl;
+    try {
+        map_.init(filename);
+        std::cout << "[DEBUG] Map initialized successfully" << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Exception during map initialization: " << e.what() << std::endl;
+        return -1;
+    } catch (...) {
+        std::cerr << "[ERROR] Unknown exception during map initialization!" << std::endl;
+        return -1;
+    }
     
     // --- 参数初始化逻辑更新 ---
+    std::cout << "[DEBUG] Setting LiDAR converter parameters..." << std::endl;
     setLidarConverterParams(filename);
 
     map_update_timer_ = node.createTimer(ros::Duration(0.05), updateMapCallback);
     map_vis_timer_ = node.createTimer(ros::Duration(1.0), visualizeMapCallback);
     
+    std::cout << "[DEBUG] Creating subscribers and synchronizer..." << std::endl;
     pointcloud_sub_.reset(new message_filters::Subscriber<sensor_msgs::PointCloud2>(node, "/pointcloud", 1));
     odom_sub_.reset(new message_filters::Subscriber<nav_msgs::Odometry>(node, "/odom", 1));
     sync_pointcloud_odom_.reset(new message_filters::Synchronizer<SyncPolicyPointCloudOdom>(
         SyncPolicyPointCloudOdom(200), *pointcloud_sub_, *odom_sub_));
     sync_pointcloud_odom_->registerCallback(boost::bind(pointCloudOdomCallback, _1, _2));
     
+    std::cout << "[DEBUG] Creating publishers..." << std::endl;
     local_update_range_pub_ = node.advertise<visualization_msgs::Marker>("/map/range/local", 10);
     slide_global_map_range_pub_ = node.advertise<visualization_msgs::Marker>("/map/range/slide", 10);
     local_map_state_pub_ = node.advertise<multilayer::VoxelGridMsgArray>("/map/local_state", 10);
     generated_depth_pub_ = node.advertise<sensor_msgs::Image>("/generated_depth", 10);
 
     depth_need_update_ = false;
+    
+    std::cout << "[DEBUG] Node setup complete, starting ROS spin..." << std::endl;
+    std::cout << "[DEBUG] Waiting for point cloud and odometry messages..." << std::endl;
 
     ros::spin();
 
+    std::cout << "[DEBUG] ========== MAIN END ==========" << std::endl;
     return 0;
 }
