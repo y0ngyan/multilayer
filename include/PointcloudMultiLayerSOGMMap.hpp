@@ -295,9 +295,26 @@ private:
     cv::Mat depth_valid_count_;    // 有效像素计数的积分图像
     bool integral_images_ready_ = false; // 标记积分图像是否已准备好
     
+public:
+    enum DebugLevel {
+        DEBUG_NONE = 0,      // 无调试输出
+        DEBUG_ERROR = 1,     // 只输出错误信息
+        DEBUG_WARNING = 2,   // 输出警告和错误信息
+        DEBUG_INFO = 3,      // 输出基本信息、警告和错误
+        DEBUG_VERBOSE = 4,   // 输出详细调试信息
+        DEBUG_ALL = 5        // 输出所有调试信息
+    };
+
+private:
     // 遮挡和自由判断的阈值
     double occlusion_ratio_threshold_ = 0.95;  // 遮挡判断阈值（95%）
     double free_ratio_threshold_ = 0.95;       // 自由判断阈值（95%）
+
+    // 调试级别控制
+    static DebugLevel debug_level_;
+    
+    // 调试输出宏定义的辅助函数
+    void debugPrint(DebugLevel level, const std::string& message) const;
 
     int min_sample_pixels_ = 9; // 最小采样像素数，避免过少采样导致的误判
     double max_std_dev_ = 2.0; // 最大标准差阈值，避免过大标准差导致的误判
@@ -402,6 +419,12 @@ public:
     void update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
         const cv::Mat &depth_image, const Eigen::Matrix3d &R_C_2_W,
         const Eigen::Vector3d &T_C_2_W, Eigen::Vector3d camera_pos);
+
+    // 调试级别控制函数
+    static void setDebugLevel(DebugLevel level);
+    static DebugLevel getDebugLevel();
+    static void enableDebug(bool enable = true);
+    static void disableDebug();
 
     // main interface
     std::vector<int> *getSlideClearIndex();

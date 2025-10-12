@@ -1,6 +1,7 @@
 <launch>
 
     <node pkg="multilayer" name="pointcloud_multilayer_node" type="pointcloud_multilayer_node" output="screen">
+        <param name="debug_level" value="info" />
 <!-- 
         <remap from="/odom" to="/aft_mapped_to_init"/>
         <remap from="/pointcloud" to="/livox/pointcloud2"/> -->
