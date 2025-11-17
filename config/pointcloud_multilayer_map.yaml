@@ -7,8 +7,8 @@ OccMap:
   map_z: 40 # (unit: m)
   voxel_depth: 2
   block_depth: 3
-  near_distance_threshold: 40.0
-  far_distance_threshold: 60.0
+  near_distance_threshold: 25.0
+  far_distance_threshold: 50.0
 
   # resolution: 0.1 # (unit: m)
   # map_x: 80 # (unit: m)
@@ -37,8 +37,8 @@ OccMap:
   occlusion_ratio_threshold: 0.999   # 遮挡判断的比例阈值
   free_ratio_threshold: 0.999        # 自由判断的比例阈值
 
-  min_sample_pixels: 9 # 最小采样像素数，避免过少采样导致的误判
-  max_std_dev: 2.0 # 最大标准差阈值，避免过大标准差导致的误判
+  min_sample_pixels: 1 # 最小采样像素数，避免过少采样导致的误判
+  max_std_dev: 5.0 # 最大标准差阈值，避免过大标准差导致的误判
 
   depth_threshold_subvoxel: 0.0    # 判断是否是否相较阈值
   depth_threshold_voxel: 0.0       
@@ -88,18 +88,18 @@ LiDAR:
   # sensor_res_vert: [0.6]            # 垂直分辨率 (度)
 
   # kitti
-  # fov_theta_range: [-180.0, 180.0]  # 水平视场角范围 (度)
-  # fov_phi_range: [-25.24, 4.12]    # 垂直视场角范围 (度)
-  # fov_depth: [80.0]                  # 最大探测距离 (米)
-  # sensor_res_hor: [0.12]             # 水平分辨率 (度)
-  # sensor_res_vert: [0.4]            # 垂直分辨率 (度)
+  fov_theta_range: [-180.0, 180.0]  # 水平视场角范围 (度)
+  fov_phi_range: [-25.24, 4.12]    # 垂直视场角范围 (度)
+  fov_depth: [80.0]                  # 最大探测距离 (米)
+  sensor_res_hor: [0.12]             # 水平分辨率 (度)
+  sensor_res_vert: [0.4]            # 垂直分辨率 (度)
 
   # newer college
-  fov_theta_range: [-180.0, 180.0]  # 水平视场角范围 (度)
-  fov_phi_range: [-45.73, 46.27]    # 垂直视场角范围 (度)
-  fov_depth: [100.0]                  # 最大探测距离 (米)
-  sensor_res_hor: [0.2]             # 水平分辨率 (度)
-  sensor_res_vert: [0.7]            # 垂直分辨率 (度)
+  # fov_theta_range: [-180.0, 180.0]  # 水平视场角范围 (度)
+  # fov_phi_range: [-45.73, 46.27]    # 垂直视场角范围 (度)
+  # fov_depth: [100.0]                  # 最大探测距离 (米)
+  # sensor_res_hor: [0.2]             # 水平分辨率 (度)
+  # sensor_res_vert: [0.7]            # 垂直分辨率 (度)
 
   # mid360
   # fov_theta_range: [-180.0, 180.0]  # 水平视场角范围 (度)

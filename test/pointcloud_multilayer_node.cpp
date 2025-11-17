@@ -259,7 +259,29 @@ void pointCloudOdomCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg,
 
     // 将ROS消息转换为PCL点云
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_pcl(new pcl::PointCloud<pcl::PointXYZ>);
-    pcl::fromROSMsg(*cloud_msg, *cloud_pcl);
+    // pcl::fromROSMsg(*cloud_msg, *cloud_pcl);
+    if (cloud_msg->width == 0 || cloud_msg->height == 0 || cloud_msg->data.empty())
+    {
+        NODE_DEBUG_WARNING("Received empty point cloud message, skipping...");
+        NODE_DEBUG_ALL("========== pointCloudOdomCallback ABORTED (empty cloud) ==========");
+        return;
+    }
+    
+    NODE_DEBUG_VERBOSE("Converting ROS msg to PCL - data size: " << cloud_msg->data.size() << " bytes");
+    
+    try {
+        pcl::fromROSMsg(*cloud_msg, *cloud_pcl);
+        
+        if (cloud_pcl->points.empty()) {
+            NODE_DEBUG_WARNING("PCL conversion resulted in empty point cloud, skipping...");
+            NODE_DEBUG_ALL("========== pointCloudOdomCallback ABORTED (empty PCL) ==========");
+            return;
+        }
+    } catch (const std::exception& e) {
+        NODE_DEBUG_ERROR("Exception during PCL conversion: " << e.what());
+        NODE_DEBUG_ALL("========== pointCloudOdomCallback FAILED (PCL conversion) ==========");
+        return;
+    }
     
     NODE_DEBUG_VERBOSE("PCL cloud size: " << cloud_pcl->points.size() << " points");
     
@@ -459,7 +481,7 @@ void updateMapCallback(const ros::TimerEvent &)
 
     if (update_num % 10 == 0)
     {
-        NODE_DEBUG_INFO("max time: " << occ_max_t << ", average time: " << occ_all_t / update_num << ", time: " << (t2 - t1).toSec() * 1000.0);
+        NODE_DEBUG_INFO("max time: " << occ_max_t << "ms" << ", average time: " << occ_all_t / update_num << "ms" << ", time: " << (t2 - t1).toSec() * 1000.0 << "ms");
     }
     
     NODE_DEBUG_VERBOSE("Update " << update_num << " completed in " << (t2 - t1).toSec() * 1000.0 << "ms");

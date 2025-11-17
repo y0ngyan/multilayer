@@ -1,6 +1,23 @@
 #include "PointcloudMultiLayerSOGMMap.hpp"
 #include <set>
 
+// 调试级别静态变量初始化
+PCSOGMMap::DebugLevel PCSOGMMap::debug_level_ = PCSOGMMap::DEBUG_NONE;
+
+// 调试输出宏定义
+#define DEBUG_PRINT(level, message) \
+    do { \
+        if (PCSOGMMap::getDebugLevel() >= level) { \
+            debugPrint(level, message); \
+        } \
+    } while(0)
+
+#define DEBUG_ERROR(message) DEBUG_PRINT(PCSOGMMap::DEBUG_ERROR, "[ERROR] " + std::string(message))
+#define DEBUG_WARNING(message) DEBUG_PRINT(PCSOGMMap::DEBUG_WARNING, "[WARNING] " + std::string(message))
+#define DEBUG_INFO(message) DEBUG_PRINT(PCSOGMMap::DEBUG_INFO, "[INFO] " + std::string(message))
+#define DEBUG_VERBOSE(message) DEBUG_PRINT(PCSOGMMap::DEBUG_VERBOSE, "[VERBOSE] " + std::string(message))
+#define DEBUG_ALL(message) DEBUG_PRINT(PCSOGMMap::DEBUG_ALL, "[DEBUG] " + std::string(message))
+
 PCSOGMMap::PCSOGMMap()
 {
 }
@@ -22,7 +39,30 @@ PCSOGMMap::~PCSOGMMap()
     blocks_.clear();
     active_block_indices_.clear();
     
-    std::cout << "[PCSOGMMap] 析构完成，所有资源已释放" << std::endl;
+    DEBUG_INFO("析构完成，所有资源已释放");
+}
+
+// 调试控制函数实现
+void PCSOGMMap::setDebugLevel(DebugLevel level) {
+    debug_level_ = level;
+}
+
+PCSOGMMap::DebugLevel PCSOGMMap::getDebugLevel() {
+    return debug_level_;
+}
+
+void PCSOGMMap::enableDebug(bool enable) {
+    debug_level_ = enable ? DEBUG_ALL : DEBUG_NONE;
+}
+
+void PCSOGMMap::disableDebug() {
+    debug_level_ = DEBUG_NONE;
+}
+
+void PCSOGMMap::debugPrint(DebugLevel level, const std::string& message) const {
+    if (debug_level_ >= level) {
+        std::cout << message << std::endl;
+    }
 }
 
 // 从yaml文件中读取地图参数
@@ -39,7 +79,7 @@ void PCSOGMMap::init(std::string filename)
     cv::FileStorage fs(filename, cv::FileStorage::READ);
     if (!fs.isOpened())
     {
-        std::cerr << "无法打开配置文件: " << filename << std::endl;
+        DEBUG_ERROR("无法打开配置文件: " + filename);
         return;
     }
 
@@ -73,6 +113,9 @@ void PCSOGMMap::init(std::string filename)
     // 读取基于比例的性能优化参数
     occlusion_ratio_threshold_ = (double)(OccMap_node["occlusion_ratio_threshold"]);
     free_ratio_threshold_ = (double)(OccMap_node["free_ratio_threshold"]);
+
+    min_sample_pixels_ = (int)(OccMap_node["min_sample_pixels"]);
+    max_std_dev_ = (double)(OccMap_node["max_std_dev"]);
     
     // 读取金字塔阈值参数
     pyramid_area_threshold_[0] = (int)(OccMap_node["pyramid_area_threshold_level0"]);
@@ -85,7 +128,7 @@ void PCSOGMMap::init(std::string filename)
     // 验证金字塔阈值参数的有效性
     for (int i = 0; i < 4; ++i) {
         if (pyramid_area_threshold_[i] <= 0) {
-            std::cout << "[PCSOGMMap] 警告: 金字塔阈值 level " << i << " 无效，使用默认值" << std::endl;
+            DEBUG_WARNING("金字塔阈值 level " + std::to_string(i) + " 无效，使用默认值");
             // 使用默认值
             int default_thresholds[4] = {64, 256, 1024, 4096};
             pyramid_area_threshold_[i] = default_thresholds[i];
@@ -95,7 +138,7 @@ void PCSOGMMap::init(std::string filename)
     // 确保阈值按递增顺序排列
     for (int i = 1; i < 4; ++i) {
         if (pyramid_area_threshold_[i] <= pyramid_area_threshold_[i-1]) {
-            std::cout << "[PCSOGMMap] 警告: 金字塔阈值未按递增顺序排列，自动调整" << std::endl;
+            DEBUG_WARNING("金字塔阈值未按递增顺序排列，自动调整");
             pyramid_area_threshold_[i] = pyramid_area_threshold_[i-1] * 2;
         }
     }
@@ -149,10 +192,10 @@ void PCSOGMMap::init(std::string filename)
     // 检查地图大小是否合理
     int total_blocks = block_num_[0] * block_num_[1] * block_num_[2];
     if (total_blocks <= 0 || total_blocks > INT_MAX * 0.75) {
-        std::cerr << "地图块数量不合理: " << total_blocks << std::endl;
+        DEBUG_ERROR("地图块数量不合理: " + std::to_string(total_blocks));
         return;
     }
-    std::cout << "[PCSOGMMap] Creating block pool with " << total_blocks << " blocks" << std::endl;
+    DEBUG_INFO("Creating block pool with " + std::to_string(total_blocks) + " blocks");
     block_pool_ = std::make_unique<ObjectPool<Block>>(total_blocks);
 
     double expected_active_ratio = 0.025; // 预期只有5%的块会是活动的
@@ -160,26 +203,26 @@ void PCSOGMMap::init(std::string filename)
     size_t initial_voxel_pool_size = static_cast<size_t>(
         total_blocks * total_voxel_in_block_ * expected_active_ratio * expected_voxel_ratio
     );
-    std::cout << "[PCSOGMMap] Creating voxel pool with " << initial_voxel_pool_size << " voxels" << std::endl;
+    DEBUG_INFO("Creating voxel pool with " + std::to_string(initial_voxel_pool_size) + " voxels");
     voxel_pool_ = std::make_unique<ObjectPool<Voxel>>(initial_voxel_pool_size);
     
     // 初始化块数组
-    std::cout << "[PCSOGMMap] Initializing " << total_blocks << " blocks" << std::endl;
+    DEBUG_INFO("Initializing " + std::to_string(total_blocks) + " blocks");
     blocks_.resize(total_blocks);
     for (int i = 0; i < total_blocks; ++i) {
         // blocks_[i] = block_pool_->acquire(); // 从池中获取Block对象
         try {
             blocks_[i] = block_pool_->acquire();
             if (blocks_[i] == nullptr) {
-                std::cerr << "[PCSOGMMap] ERROR: Failed to acquire block " << i << std::endl;
+                DEBUG_ERROR("Failed to acquire block " + std::to_string(i));
                 return;
             }
         } catch (const std::exception& e) {
-            std::cerr << "[PCSOGMMap] ERROR: Exception when acquiring block " << i << ": " << e.what() << std::endl;
+            DEBUG_ERROR("Exception when acquiring block " + std::to_string(i) + ": " + std::string(e.what()));
             return;
         }
     }
-    std::cout << "[PCSOGMMap] Successfully initialized all blocks" << std::endl;
+    DEBUG_INFO("Successfully initialized all blocks");
 
     flag_traverse_ = std::vector<char>(total_blocks, 0);
     flag_rayend_ = std::vector<char>(total_blocks, 0);
@@ -189,7 +232,7 @@ void PCSOGMMap::init(std::string filename)
     // 设置多线程投影的线程数
     num_projection_threads_ = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     num_projection_threads_ = std::min(num_projection_threads_, 16);
-    std::cout << "[PCSOGMMap INIT] Using " << num_projection_threads_ << " threads for voxel projection" << std::endl;
+    DEBUG_INFO("Using " + std::to_string(num_projection_threads_) + " threads for voxel projection");
 
     // 读取占据概率参数
     cv::FileNode Prob_node = fs["Probability"];
@@ -206,27 +249,28 @@ void PCSOGMMap::init(std::string filename)
     clamp_max_log_ = logit(prob_max);
     min_occupancy_log_ = logit(prob_occupancy);
 
-    std::cout << "[PCSOGMMap] prob_hit: " << prob_hit << ", logit: " << prob_hit_log_ << std::endl;
-    std::cout << "[PCSOGMMap] prob_miss: " << prob_miss << ", logit: " << prob_miss_log_ << std::endl;
-    std::cout << "[PCSOGMMap] prob_min: " << prob_min << ", logit: " << clamp_min_log_ << std::endl;
-    std::cout << "[PCSOGMMap] prob_max: " << prob_max << ", logit: " << clamp_max_log_ << std::endl;
-    std::cout << "[PCSOGMMap] prob_occupancy: " << prob_occupancy << ", logit: " << min_occupancy_log_ << std::endl;
+    DEBUG_VERBOSE("prob_hit: " + std::to_string(prob_hit) + ", logit: " + std::to_string(prob_hit_log_));
+    DEBUG_VERBOSE("prob_miss: " + std::to_string(prob_miss) + ", logit: " + std::to_string(prob_miss_log_));
+    DEBUG_VERBOSE("prob_min: " + std::to_string(prob_min) + ", logit: " + std::to_string(clamp_min_log_));
+    DEBUG_VERBOSE("prob_max: " + std::to_string(prob_max) + ", logit: " + std::to_string(clamp_max_log_));
+    DEBUG_VERBOSE("prob_occupancy: " + std::to_string(prob_occupancy) + ", logit: " + std::to_string(min_occupancy_log_));
 
     // 初始化数据结构
     slideClearIndex_.clear();
 
     // 初始化完成
-    std::cout << "[PCSOGMMap] 初始化完成, 地图尺寸: " << map_x << " x " << map_y << " x " << map_z << " m" << std::endl;
-    std::cout << "[PCSOGMMap] 子体素分辨率: " << sub_voxel_res_ << " m, 体素分辨率: " << voxel_res_ 
-              << " m, 块分辨率: " << block_res_ << " m" << std::endl;
-    std::cout << "[PCSOGMMap] 块数量: " << block_num_.transpose() << " 总块数: " << total_blocks << std::endl;
-    std::cout << "[PCSOGMMap] 金字塔: " << pyramid_area_threshold_[0] << ", " 
-              << pyramid_area_threshold_[1] << ", " << pyramid_area_threshold_[2] << ", " 
-              << pyramid_area_threshold_[3] << std::endl;
-    std::cout << "[PCSOGMMap] 金字塔最小宽度像素数: " << min_width_pixels_ << ", 最小高度像素数: " << min_height_pixels_ << std::endl;
-    std::cout << "[PCSOGMMap] 比例参数: "
-              << " occlusion_ratio_threshold: " << occlusion_ratio_threshold_
-              << ", free_ratio_threshold: " << free_ratio_threshold_ << std::endl;
+    DEBUG_INFO("初始化完成, 地图尺寸: " + std::to_string(map_x) + " x " + std::to_string(map_y) + " x " + std::to_string(map_z) + " m");
+    DEBUG_INFO("子体素分辨率: " + std::to_string(sub_voxel_res_) + " m, 体素分辨率: " + std::to_string(voxel_res_) 
+              + " m, 块分辨率: " + std::to_string(block_res_) + " m");
+    DEBUG_INFO("块数量: [" + std::to_string(block_num_[0]) + ", " + std::to_string(block_num_[1]) + ", " + std::to_string(block_num_[2]) + "] 总块数: " + std::to_string(total_blocks));
+    DEBUG_VERBOSE("金字塔: " + std::to_string(pyramid_area_threshold_[0]) + ", " 
+              + std::to_string(pyramid_area_threshold_[1]) + ", " + std::to_string(pyramid_area_threshold_[2]) + ", " 
+              + std::to_string(pyramid_area_threshold_[3]));
+    DEBUG_VERBOSE("金字塔最小宽度像素数: " + std::to_string(min_width_pixels_) + ", 最小高度像素数: " + std::to_string(min_height_pixels_));
+    DEBUG_VERBOSE("比例参数: occlusion_ratio_threshold: " + std::to_string(occlusion_ratio_threshold_)
+              + ", free_ratio_threshold: " + std::to_string(free_ratio_threshold_));
+    DEBUG_VERBOSE("最小采样像素数: " + std::to_string(min_sample_pixels_));
+    DEBUG_VERBOSE("最大标准差阈值: " + std::to_string(max_std_dev_));
     fs.release();
 }
 
@@ -242,7 +286,7 @@ void PCSOGMMap::setCameraParameters(const std::vector<double>& fov_theta_range_d
     if (fov_theta_range_deg.size() < 2 || fov_phi_range_deg.size() < 2 ||
         sensor_res_hor_deg.size() != fov_theta_range_deg.size() - 1 ||
         sensor_res_vert_deg.size() != fov_phi_range_deg.size() - 1) {
-        std::cerr << "[PCSOGMMap] ERROR: Invalid FOV range or resolution parameters" << std::endl;
+        DEBUG_ERROR("Invalid FOV range or resolution parameters");
         return;
     }
     
@@ -290,13 +334,13 @@ void PCSOGMMap::setCameraParameters(const std::vector<double>& fov_theta_range_d
     depth_maxdist_ = depth_maxdist;
     depth_mindist_ = depth_mindist;
     
-    std::cout << "[PCSOGMMap] 球面投影参数设置完成:" << std::endl;
-    std::cout << "  水平FOV: [" << fov_theta_range_deg_[0] << "°, " 
-              << fov_theta_range_deg_.back() << "°]" << std::endl;
-    std::cout << "  垂直FOV: [" << fov_phi_range_deg_[0] << "°, " 
-              << fov_phi_range_deg_.back() << "°]" << std::endl;
-    std::cout << "  深度图尺寸: " << depth_width_ << "x" << depth_height_ << std::endl;
-    std::cout << "  深度范围: [" << depth_mindist_ << "m, " << depth_maxdist_ << "m]" << std::endl;
+    DEBUG_INFO("球面投影参数设置完成:");
+    DEBUG_INFO("  水平FOV: [" + std::to_string(fov_theta_range_deg_[0]) + "°, " 
+              + std::to_string(fov_theta_range_deg_.back()) + "°]");
+    DEBUG_INFO("  垂直FOV: [" + std::to_string(fov_phi_range_deg_[0]) + "°, " 
+              + std::to_string(fov_phi_range_deg_.back()) + "°]");
+    DEBUG_INFO("  深度图尺寸: " + std::to_string(depth_width_) + "x" + std::to_string(depth_height_));
+    DEBUG_INFO("  深度范围: [" + std::to_string(depth_mindist_) + "m, " + std::to_string(depth_maxdist_) + "m]");
 }
 
 void PCSOGMMap::setupDepthMapSize() {
@@ -319,13 +363,22 @@ void PCSOGMMap::setupDepthMapSize() {
         depth_height_ += len;
     }
     
-    std::cout << "[PCSOGMMap] Calculated depth map size: " << depth_width_ << " (width) x " 
-              << depth_height_ << " (height)" << std::endl;
+    DEBUG_VERBOSE("Calculated depth map size: " + std::to_string(depth_width_) + " (width) x " 
+              + std::to_string(depth_height_) + " (height)");
 }
 
 void PCSOGMMap::update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr,
         const cv::Mat &depth_image, const Eigen::Matrix3d &R_C_2_W,
         const Eigen::Vector3d &T_C_2_W, Eigen::Vector3d camera_pos){
+
+    DEBUG_ALL("========== PCSOGMMap::update START ==========");
+    DEBUG_VERBOSE("Thread ID: " + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
+    DEBUG_VERBOSE("Input parameters:");
+    DEBUG_VERBOSE("- Hit points: " + std::to_string(ptws_hit_ptr ? ptws_hit_ptr->points.size() : 0));
+    DEBUG_VERBOSE("- Miss points: " + std::to_string(ptws_miss_ptr ? ptws_miss_ptr->points.size() : 0));
+    DEBUG_VERBOSE("- Depth image: " + std::to_string(depth_image.rows) + "x" + std::to_string(depth_image.cols) + 
+               ", type: " + std::to_string(depth_image.type()));
+    DEBUG_VERBOSE("- Camera position: (" + std::to_string(camera_pos.x()) + ", " + std::to_string(camera_pos.y()) + ", " + std::to_string(camera_pos.z()) + ")");
 
     static int update_count = 0;
     update_count++;
@@ -335,15 +388,14 @@ void PCSOGMMap::update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointC
         auto block_stats = block_pool_->getStats();
         auto voxel_stats = voxel_pool_->getStats();
         
-        std::cout << "[PCSOGMMap] Update #" << update_count 
-                  << " - Active blocks: " << active_block_indices_.size()
-                  << ", Block pool: " << block_stats.used_count << "/" << block_stats.total_capacity
-                  << ", Voxel pool: " << voxel_stats.used_count << "/" << voxel_stats.total_capacity
-                  << std::endl;
+        DEBUG_INFO("Update #" + std::to_string(update_count) 
+                  + " - Active blocks: " + std::to_string(active_block_indices_.size())
+                  + ", Block pool: " + std::to_string(block_stats.used_count) + "/" + std::to_string(block_stats.total_capacity)
+                  + ", Voxel pool: " + std::to_string(voxel_stats.used_count) + "/" + std::to_string(voxel_stats.total_capacity));
                   
         // 如果使用率过高，发出警告
         if (voxel_stats.used_count > voxel_stats.total_capacity * 0.9) {
-            std::cout << "[PCSOGMMap] WARNING: Voxel pool usage is very high!" << std::endl;
+            DEBUG_WARNING("Voxel pool usage is very high!");
         }
     }
 
@@ -361,15 +413,25 @@ void PCSOGMMap::update(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointC
     //     }
     // }
 
+    DEBUG_VERBOSE("Starting slideMap...");
+    ros::Time t1 = ros::Time::now();
     slideMap(camera_pos);
-    // ros::Time t1 = ros::Time::now();
+    ros::Time t2 = ros::Time::now();
+    DEBUG_VERBOSE("slideMap completed in " + std::to_string((t2 - t1).toSec() * 1000) + " ms");
+    
+    DEBUG_VERBOSE("Starting raycastProcess...");
+    t1 = ros::Time::now();
     raycastProcess(ptws_hit_ptr, ptws_miss_ptr, camera_pos);
-    // ros::Time t2 = ros::Time::now();
-    // std::cout << "raycast time: " << (t2 - t1).toSec() * 1000 << " ms" << std::endl;
-    // t1 = ros::Time::now();
+    t2 = ros::Time::now();
+    DEBUG_VERBOSE("raycastProcess completed in " + std::to_string((t2 - t1).toSec() * 1000) + " ms");
+    
+    DEBUG_VERBOSE("Starting voxelPolarProjectionProcessWithRaycast...");
+    t1 = ros::Time::now();
     voxelPolarProjectionProcessWithRaycast(depth_image, R_C_2_W, T_C_2_W);
-    // t2 = ros::Time::now();
-    // std::cout << "projection time: " << (t2 - t1).toSec() * 1000 << " ms" << std::endl;
+    t2 = ros::Time::now();
+    DEBUG_VERBOSE("voxelPolarProjectionProcessWithRaycast completed in " + std::to_string((t2 - t1).toSec() * 1000) + " ms");
+    
+    DEBUG_ALL("========== PCSOGMMap::update END ==========");
 }
 
 // slide map
@@ -694,22 +756,59 @@ Eigen::Vector3d PCSOGMMap::closetPointInMap(Eigen::Vector3d pos, Eigen::Vector3d
 
 void PCSOGMMap::raycastProcess(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl::PointCloud<pcl::PointXYZ> *ptws_miss_ptr, Eigen::Vector3d camera_pos)
 {
+    DEBUG_ALL("========== Starting raycastProcess ==========");
+    DEBUG_VERBOSE("Thread ID: " + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
+    
+    // 输入验证
+    if (!ptws_hit_ptr) {
+        DEBUG_ERROR("ptws_hit_ptr is null!");
+        return;
+    }
+    if (!ptws_miss_ptr) {
+        DEBUG_ERROR("ptws_miss_ptr is null!");
+        return;
+    }
+    
+    DEBUG_VERBOSE("Input validation passed - hit points: " + std::to_string(ptws_hit_ptr->size()) + 
+                  ", miss points: " + std::to_string(ptws_miss_ptr->size()));
+    DEBUG_VERBOSE("Camera position: [" + std::to_string(camera_pos.x()) + ", " + std::to_string(camera_pos.y()) + ", " + std::to_string(camera_pos.z()) + "]");
+    
+    // 检查输入数据是否为空
+    if (ptws_hit_ptr->size() == 0 && ptws_miss_ptr->size() == 0) {
+        // DEBUG_WARNING("Both hit and miss point clouds are empty, exiting raycastProcess");
+        return;
+    }
+    
+    DEBUG_VERBOSE("Incrementing raycast counter");
     raycast_num_ += 1;
     char current_raycast = static_cast<char>(raycast_num_ & 0xFF);
+    DEBUG_VERBOSE("Current raycast ID: " + std::to_string(static_cast<int>(current_raycast)));
     
     // 确保标志数组大小与地图块数量匹配
-    if (flag_traverse_.size() != getNum()) {
-        flag_traverse_ = std::vector<char>(getNum(), 0);
+    DEBUG_VERBOSE("Checking flag arrays size");
+    size_t map_block_count = getNum();
+    DEBUG_VERBOSE("Map block count: " + std::to_string(map_block_count));
+    
+    if (flag_traverse_.size() != map_block_count) {
+        DEBUG_VERBOSE("Resizing flag_traverse_ from " + std::to_string(flag_traverse_.size()) + " to " + std::to_string(map_block_count));
+        flag_traverse_ = std::vector<char>(map_block_count, 0);
+        DEBUG_VERBOSE("flag_traverse_ resize completed");
     }
-    if (flag_rayend_.size() != getNum()) {
-        flag_rayend_ = std::vector<char>(getNum(), 0);
+    if (flag_rayend_.size() != map_block_count) {
+        DEBUG_VERBOSE("Resizing flag_rayend_ from " + std::to_string(flag_rayend_.size()) + " to " + std::to_string(map_block_count));
+        flag_rayend_ = std::vector<char>(map_block_count, 0);
+        DEBUG_VERBOSE("flag_rayend_ resize completed");
     }
 
+    DEBUG_VERBOSE("Computing ray endpoint");
     Eigen::Vector3d ray_end = camera_pos * block_res_inv_;
+    DEBUG_VERBOSE("Ray endpoint: [" + std::to_string(ray_end.x()) + ", " + std::to_string(ray_end.y()) + ", " + std::to_string(ray_end.z()) + "]");
     
     // 清空之前收集的块
+    DEBUG_VERBOSE("Clearing previous block collections");
     occ_blocks_.clear();
     free_blocks_.clear();
+    DEBUG_VERBOSE("Block collections cleared successfully");
     
     // 为防止线程冲突，每个线程使用独立的缓存
     struct ThreadCache {
@@ -718,54 +817,152 @@ void PCSOGMMap::raycastProcess(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl
         int processed_count = 0;
     };
     
+    DEBUG_ALL("Setting up thread processing");
+    
     // 计算点云分块处理策略
-    size_t total_points = ptws_hit_ptr->size() + ptws_miss_ptr->size();
-    int points_per_thread = (total_points + num_projection_threads_ - 1) / num_projection_threads_;
+    size_t hit_points = ptws_hit_ptr->size();
+    size_t miss_points = ptws_miss_ptr->size();
+    size_t total_points = hit_points + miss_points;
+    
+    DEBUG_VERBOSE("Hit points: " + std::to_string(hit_points) + ", Miss points: " + std::to_string(miss_points) + 
+              ", Total points: " + std::to_string(total_points) + ", Available threads: " + std::to_string(num_projection_threads_));
+    
+    // 如果总点数为0，直接返回
+    if (total_points == 0) {
+        DEBUG_WARNING("No points to process, exiting raycastProcess");
+        return;
+    }
+    
+    // 限制线程数量不超过实际点数，且至少为1
+    int effective_threads = std::max(1, std::min(num_projection_threads_, static_cast<int>(total_points)));
+    int points_per_thread = (total_points + effective_threads - 1) / effective_threads;
+    
+    DEBUG_ALL("Effective threads: " + std::to_string(effective_threads) + 
+              ", Points per thread: " + std::to_string(points_per_thread));
     
     // 创建线程并分配工作
     std::vector<std::thread> threads;
-    std::vector<ThreadCache> thread_caches(num_projection_threads_);
+    std::vector<ThreadCache> thread_caches(effective_threads);
+    
+    DEBUG_ALL("Thread vectors created, reserving cache space");
     
     // 为每个线程的缓存预分配合理空间
-    for (auto& cache : thread_caches) {
+    for (int i = 0; i < effective_threads; ++i) {
+        auto& cache = thread_caches[i];
         cache.local_occ_blocks.reserve(points_per_thread);
         cache.local_free_blocks.reserve(points_per_thread * 50); // 光线可能穿过多个空闲块
+        DEBUG_ALL("Thread " + std::to_string(i) + " cache reserved");
     }
     
+    DEBUG_ALL("Starting thread creation and work assignment");
+    
     // ros::Time t1 = ros::Time::now();
-    for (int t = 0; t < num_projection_threads_; ++t) {
-        size_t hit_start = t * points_per_thread;
-        size_t hit_end = std::min(hit_start + points_per_thread, ptws_hit_ptr->size());
+    for (int t = 0; t < effective_threads; ++t) {
+        DEBUG_ALL("Creating thread " + std::to_string(t));
         
-        size_t miss_start = 0;
-        size_t miss_end = 0;
+        // 计算该线程应处理的总点数范围
+        size_t thread_start = t * points_per_thread;
+        size_t thread_end = std::min(thread_start + points_per_thread, total_points);
         
-        // 如果hit部分分配完毕，继续分配miss部分
-        if (hit_end == ptws_hit_ptr->size()) {
-            size_t remaining = points_per_thread - (hit_end - hit_start);
-            miss_start = (t - (total_points - ptws_miss_ptr->size()) / points_per_thread) * points_per_thread;
-            miss_end = std::min(miss_start + remaining, ptws_miss_ptr->size());
+        DEBUG_ALL("Thread " + std::to_string(t) + " - total point range: [" + std::to_string(thread_start) + ", " + std::to_string(thread_end) + ")");
+        
+        // 检查是否有实际工作分配
+        if (thread_start >= thread_end) {
+            DEBUG_ALL("Thread " + std::to_string(t) + " has no work assigned, skipping");
+            continue;
         }
+        
+        // 分配hit和miss点
+        size_t hit_start = 0, hit_end = 0;
+        size_t miss_start = 0, miss_end = 0;
+        
+        if (thread_start < hit_points) {
+            // 该线程处理部分或全部hit点
+            hit_start = thread_start;
+            hit_end = std::min(thread_end, hit_points);
+            
+            // 如果线程还有剩余容量，处理miss点
+            if (hit_end < thread_end && hit_points < thread_end) {
+                miss_start = 0;
+                miss_end = std::min(thread_end - hit_points, miss_points);
+            }
+        } else {
+            // 该线程只处理miss点
+            miss_start = thread_start - hit_points;
+            miss_end = std::min(thread_end - hit_points, miss_points);
+        }
+        
+        DEBUG_ALL("Thread " + std::to_string(t) + " - hit range: [" + std::to_string(hit_start) + ", " + std::to_string(hit_end) + 
+                  "), miss range: [" + std::to_string(miss_start) + ", " + std::to_string(miss_end) + ")");
+        
+        DEBUG_ALL("Thread " + std::to_string(t) + " - creating lambda and emplacing thread");
         
         // 创建线程，使用引用捕获避免数据复制
         threads.emplace_back([&, t, hit_start, hit_end, miss_start, miss_end, current_raycast]() {
-            RayCaster raycaster;
-            ThreadCache& cache = thread_caches[t];
+            DEBUG_ALL("Thread " + std::to_string(t) + " started, creating raycaster");
+            
+            // 早期检查：如果该线程没有分配到任何工作，直接退出
+            if (hit_start >= hit_end && miss_start >= miss_end) {
+                DEBUG_ALL("Thread " + std::to_string(t) + " has no work assigned, exiting early");
+                return;
+            }
+            
+            try {
+                RayCaster raycaster;
+                ThreadCache& cache = thread_caches[t];
+                
+                DEBUG_ALL("Thread " + std::to_string(t) + " - Raycaster created, processing hit points");
             
             // 1. 处理命中点云
+            DEBUG_ALL("Thread " + std::to_string(t) + "] Processing " + std::to_string(hit_end - hit_start) + " hit points");
             for (size_t i = hit_start; i < hit_end; ++i) {
+                if (i % 100 == 0) {  // 每100个点打印一次进度
+                    DEBUG_VERBOSE("Thread " + std::to_string(t) + "] Processing hit point " + std::to_string(i - hit_start + 1) + 
+                              "/" + std::to_string(hit_end - hit_start));
+                }
+                
                 // 获取点的世界坐标
+                DEBUG_ALL("Thread " + std::to_string(t) + "] Getting world coordinates for point " + std::to_string(i));
                 Eigen::Vector3d pt_w{ptws_hit_ptr->at(i).x, ptws_hit_ptr->at(i).y, ptws_hit_ptr->at(i).z};
+                DEBUG_ALL("Thread " + std::to_string(t) + "] Point " + std::to_string(i) + ": [" + std::to_string(pt_w.x()) + ", " + std::to_string(pt_w.y()) + ", " + std::to_string(pt_w.z()) + "]");
                 
                 // 将世界坐标转换为块索引
+                DEBUG_ALL("Thread " + std::to_string(t) + "] Converting world to block index");
                 Eigen::Vector3i block_idx;
-                worldToBlockIdx(pt_w, block_idx);
+                try {
+                    worldToBlockIdx(pt_w, block_idx);
+                    DEBUG_ALL("Thread " + std::to_string(t) + "] Block index: [" + std::to_string(block_idx.x()) + ", " + std::to_string(block_idx.y()) + ", " + std::to_string(block_idx.z()) + "]");
+                } catch (const std::exception& e) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] EXCEPTION in worldToBlockIdx: " + std::string(e.what()));
+                    continue;
+                } catch (...) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] UNKNOWN EXCEPTION in worldToBlockIdx");
+                    continue;
+                }
                 
                 if (isBlockIdxInMap(block_idx)) {
+                    DEBUG_ALL("Thread " + std::to_string(t) + "] Block is in map, converting to linear index");
                     int block_linear_idx;
-                    blockIdxToLocalLinear(block_idx, block_linear_idx);
+                    try {
+                        blockIdxToLocalLinear(block_idx, block_linear_idx);
+                        DEBUG_ALL("Thread " + std::to_string(t) + "] Block linear index: " + std::to_string(block_linear_idx));
+                        
+                        // 边界检查
+                        if (block_linear_idx < 0 || block_linear_idx >= static_cast<int>(flag_rayend_.size())) {
+                            DEBUG_ERROR("Thread " + std::to_string(t) + "] ERROR: block_linear_idx " + std::to_string(block_linear_idx) + 
+                                      " out of bounds [0, " + std::to_string(flag_rayend_.size()) + ")");
+                            continue;
+                        }
+                    } catch (const std::exception& e) {
+                        DEBUG_ERROR("Thread " + std::to_string(t) + "] EXCEPTION in blockIdxToLocalLinear: " + std::string(e.what()));
+                        continue;
+                    } catch (...) {
+                        DEBUG_ERROR("Thread " + std::to_string(t) + "] UNKNOWN EXCEPTION in blockIdxToLocalLinear");
+                        continue;
+                    }
                     
                     // 使用原子操作检查和设置flag_rayend_标志
+                    DEBUG_ALL("Thread " + std::to_string(t) + "] Checking rayend flag");
                     bool already_marked = false;
                     #pragma omp atomic read
                     already_marked = (flag_rayend_[block_linear_idx] == current_raycast);
@@ -794,53 +991,135 @@ void PCSOGMMap::raycastProcess(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl
                 }
                 
                 // 创建从命中点到相机的光线
+                DEBUG_ALL("Thread " + std::to_string(t) + "] Creating ray from hit point to camera");
                 Eigen::Vector3d ray_start = pt_w * block_res_inv_;
+                DEBUG_ALL("Thread " + std::to_string(t) + "] Ray start: [" + std::to_string(ray_start.x()) + ", " + std::to_string(ray_start.y()) + ", " + std::to_string(ray_start.z()) + "]");
                 
                 // 光线步进参数化，使用块分辨率
-                raycaster.setInput(ray_start, ray_end);
-                
-                // 收集光线经过的所有块
-                Eigen::Vector3i ray_block;
-                while (raycaster.step(ray_block)) {
-                    
-                    int block_linear_idx;
-                    blockIdxToLocalLinear(ray_block, block_linear_idx);
-                    
-                    // 标记未命中的块（光线穿过但不是终点）
-                    bool already_marked = false;
-                    #pragma omp atomic read
-                    already_marked = (flag_traverse_[block_linear_idx] == current_raycast);
-                    
-                    if (already_marked) {
-                        // break; // 如果已处理过，则跳过
+                DEBUG_ALL("Thread " + std::to_string(t) + "] Setting raycaster input");
+                try {
+                    bool setInput_success = raycaster.setInput(ray_start, ray_end);
+                    if (!setInput_success) {
+                        DEBUG_WARNING("Thread " + std::to_string(t) + "] raycaster.setInput returned false");
                         continue;
                     }
+                    DEBUG_ALL("Thread " + std::to_string(t) + "] Raycaster input set successfully");
+                } catch (const std::exception& e) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] EXCEPTION in raycaster.setInput: " + std::string(e.what()));
+                    continue;
+                } catch (...) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] UNKNOWN EXCEPTION in raycaster.setInput");
+                    continue;
+                }
+                
+                // 收集光线经过的所有块
+                DEBUG_ALL("Thread " + std::to_string(t) + "] Starting ray stepping");
+                Eigen::Vector3i ray_block;
+                int step_count = 0;
+                int max_steps = 10000; // 防止无限循环
+                
+                try {
+                    while (raycaster.step(ray_block) && step_count < max_steps) {
+                        step_count++;
+                        if (step_count % 1000 == 0) {
+                            DEBUG_VERBOSE("Thread " + std::to_string(t) + "] Ray step " + std::to_string(step_count) + ", block: [" + 
+                                      std::to_string(ray_block.x()) + ", " + std::to_string(ray_block.y()) + ", " + std::to_string(ray_block.z()) + "]");
+                        }
+                        
+                        int block_linear_idx;
+                        try {
+                            blockIdxToLocalLinear(ray_block, block_linear_idx);
+                            
+                            // 边界检查
+                            if (block_linear_idx < 0 || block_linear_idx >= static_cast<int>(flag_traverse_.size())) {
+                                DEBUG_WARNING("Thread " + std::to_string(t) + "] WARNING: block_linear_idx " + std::to_string(block_linear_idx) + 
+                                          " out of bounds [0, " + std::to_string(flag_traverse_.size()) + ") in ray step " + std::to_string(step_count));
+                                continue;
+                            }
+                        } catch (const std::exception& e) {
+                            DEBUG_ERROR("Thread " + std::to_string(t) + "] EXCEPTION in blockIdxToLocalLinear during ray step " + std::to_string(step_count) + ": " + std::string(e.what()));
+                            continue;
+                        } catch (...) {
+                            DEBUG_ERROR("Thread " + std::to_string(t) + "] UNKNOWN EXCEPTION in blockIdxToLocalLinear during ray step " + std::to_string(step_count));
+                            continue;
+                        }
+                        
+                        // 标记未命中的块（光线穿过但不是终点）
+                        bool already_marked = false;
+                        #pragma omp atomic read
+                        already_marked = (flag_traverse_[block_linear_idx] == current_raycast);
+                        
+                        if (already_marked) {
+                            // break; // 如果已处理过，则跳过
+                            continue;
+                        }
+                        
+                        #pragma omp atomic write
+                        flag_traverse_[block_linear_idx] = current_raycast;
+                        cache.processed_count++;
+                        
+                        // 将光线经过的块添加到空闲列表
+                        cache.local_free_blocks.push_back(block_linear_idx);
+                    }
                     
-                    #pragma omp atomic write
-                    flag_traverse_[block_linear_idx] = current_raycast;
-                    cache.processed_count++;
+                    if (step_count >= max_steps) {
+                        DEBUG_WARNING("Thread " + std::to_string(t) + "] WARNING: Ray stepping terminated due to max_steps limit (" + std::to_string(max_steps) + ")");
+                    } else {
+                        DEBUG_ALL("Thread " + std::to_string(t) + "] Ray stepping completed normally after " + std::to_string(step_count) + " steps");
+                    }
                     
-                    // 将光线经过的块添加到空闲列表
-                    cache.local_free_blocks.push_back(block_linear_idx);
+                } catch (const std::exception& e) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] EXCEPTION during ray stepping at step " + std::to_string(step_count) + ": " + std::string(e.what()));
+                } catch (...) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] UNKNOWN EXCEPTION during ray stepping at step " + std::to_string(step_count));
                 }
             }
             
             // 2. 处理未命中点云
+            DEBUG_ALL("Thread " + std::to_string(t) + "] Processing " + std::to_string(miss_end - miss_start) + " miss points");
             for (size_t i = miss_start; i < miss_end; ++i) {
+                if ((i - miss_start) % 100 == 0) {  // 每100个点打印一次进度
+                    DEBUG_VERBOSE("Thread " + std::to_string(t) + "] Processing miss point " + std::to_string(i - miss_start + 1) + 
+                              "/" + std::to_string(miss_end - miss_start));
+                }
+                
                 // 同样获取点的世界坐标
                 Eigen::Vector3d pt_w{ptws_miss_ptr->at(i).x, ptws_miss_ptr->at(i).y, ptws_miss_ptr->at(i).z};
                 
                 // 将世界坐标转换为块索引
                 Eigen::Vector3i block_idx;
-                worldToBlockIdx(pt_w, block_idx);
-                
-                if (!isBlockIdxInMap(block_idx)) {
-                    pt_w = closetPointInMap(pt_w, camera_pos);
+                try {
                     worldToBlockIdx(pt_w, block_idx);
+                    
+                    if (!isBlockIdxInMap(block_idx)) {
+                        pt_w = closetPointInMap(pt_w, camera_pos);
+                        worldToBlockIdx(pt_w, block_idx);
+                    }
+                } catch (const std::exception& e) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] EXCEPTION in miss point worldToBlockIdx: " + std::string(e.what()));
+                    continue;
+                } catch (...) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] UNKNOWN EXCEPTION in miss point worldToBlockIdx");
+                    continue;
                 }
                 
                 int block_linear_idx;
-                blockIdxToLocalLinear(block_idx, block_linear_idx);
+                try {
+                    blockIdxToLocalLinear(block_idx, block_linear_idx);
+                    
+                    // 边界检查
+                    if (block_linear_idx < 0 || block_linear_idx >= static_cast<int>(flag_traverse_.size())) {
+                        DEBUG_ERROR("Thread " + std::to_string(t) + "] ERROR: miss point block_linear_idx " + std::to_string(block_linear_idx) + 
+                                  " out of bounds [0, " + std::to_string(flag_traverse_.size()) + ")");
+                        continue;
+                    }
+                } catch (const std::exception& e) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] EXCEPTION in miss point blockIdxToLocalLinear: " + std::string(e.what()));
+                    continue;
+                } catch (...) {
+                    DEBUG_ERROR("Thread " + std::to_string(t) + "] UNKNOWN EXCEPTION in miss point blockIdxToLocalLinear");
+                    continue;
+                }
                 
                 // 将未命中的终点块标记为空闲
                 bool already_marked = false;
@@ -882,40 +1161,69 @@ void PCSOGMMap::raycastProcess(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl
                     cache.local_free_blocks.push_back(block_linear_idx);
                 }
             }
+            
+            DEBUG_ALL("Thread " + std::to_string(t) + "] Thread processing completed successfully");
+            
+            } catch (const std::exception& e) {
+                DEBUG_ERROR("Thread " + std::to_string(t) + "] EXCEPTION caught: " + std::string(e.what()));
+            } catch (...) {
+                DEBUG_ERROR("Thread " + std::to_string(t) + "] UNKNOWN EXCEPTION caught");
+            }
         });
     }
     
+    DEBUG_VERBOSE("All threads created, waiting for completion");
+    
     // 等待所有线程完成
-    for (auto& thread : threads) {
-        thread.join();
+    for (int i = 0; i < threads.size(); ++i) {
+        DEBUG_VERBOSE("Waiting for thread " + std::to_string(i) + " to complete");
+        threads[i].join();
+        DEBUG_VERBOSE("Thread " + std::to_string(i) + " completed");
     }
+    
+    DEBUG_VERBOSE("All threads completed, starting result merging");
 
     // ros::Time t2 = ros::Time::now();
     // std::cout << "raycast time: " << (t2 - t1).toSec() * 1000 << " ms" << std::endl;
 
     // 合并所有线程的结果
+    DEBUG_VERBOSE("Starting result aggregation");
     int total_processed_count = 0;
     
     // 预先计算结果大小，避免多次重新分配内存
     size_t total_occ_size = 0;
     size_t total_free_size = 0;
-    for (const auto& cache : thread_caches) {
+    for (int i = 0; i < thread_caches.size(); ++i) {
+        const auto& cache = thread_caches[i];
         total_occ_size += cache.local_occ_blocks.size();
         total_free_size += cache.local_free_blocks.size();
         total_processed_count += cache.processed_count;
+        DEBUG_VERBOSE("Thread " + std::to_string(i) + " stats - occ: " + std::to_string(cache.local_occ_blocks.size()) + 
+                  ", free: " + std::to_string(cache.local_free_blocks.size()) + 
+                  ", processed: " + std::to_string(cache.processed_count));
     }
     
+    DEBUG_VERBOSE("Total stats - occ: " + std::to_string(total_occ_size) + 
+              ", free: " + std::to_string(total_free_size) + 
+              ", processed: " + std::to_string(total_processed_count));
+    
     // 预先分配空间
+    DEBUG_VERBOSE("Reserving space for result vectors");
     occ_blocks_.reserve(total_occ_size);
     free_blocks_.reserve(total_free_size);
+    DEBUG_VERBOSE("Space reservation completed");
 
     // t1 = ros::Time::now();
     
     // 合并结果，去除重复项
+    DEBUG_VERBOSE("Starting deduplication process");
     std::unordered_set<int> unique_occ_blocks;
     std::unordered_set<int> unique_free_blocks;
     
-    for (const auto& cache : thread_caches) {
+    for (int i = 0; i < thread_caches.size(); ++i) {
+        const auto& cache = thread_caches[i];
+        DEBUG_VERBOSE("Processing thread " + std::to_string(i) + " results for deduplication");
+        
         for (const auto& block_idx : cache.local_occ_blocks) {
             unique_occ_blocks.insert(block_idx);
         }
@@ -926,14 +1234,26 @@ void PCSOGMMap::raycastProcess(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl
                 unique_free_blocks.insert(block_idx);
             }
         }
+        DEBUG_VERBOSE("Thread " + std::to_string(i) + " deduplication completed");
     }
     
+    DEBUG_VERBOSE("Deduplication completed - unique occ: " + std::to_string(unique_occ_blocks.size()) + 
+              ", unique free: " + std::to_string(unique_free_blocks.size()));
+    
     // 将去重后的结果复制到最终列表
+    DEBUG_VERBOSE("Copying deduplicated results to final vectors");
     occ_blocks_.insert(occ_blocks_.end(), unique_occ_blocks.begin(), unique_occ_blocks.end());
     free_blocks_.insert(free_blocks_.end(), unique_free_blocks.begin(), unique_free_blocks.end());
+    DEBUG_VERBOSE("Final vector copy completed");
     
     // 更新处理的块数量统计
     processed_blocks_count_ = total_processed_count;
+    
+    DEBUG_VERBOSE("Final statistics:");
+    DEBUG_VERBOSE("- Total occupied blocks: " + std::to_string(occ_blocks_.size()));
+    DEBUG_VERBOSE("- Total free blocks: " + std::to_string(free_blocks_.size()));
+    DEBUG_VERBOSE("- Total processed blocks: " + std::to_string(processed_blocks_count_));
+    DEBUG_VERBOSE("========== raycastProcess completed successfully ==========");
 }
 
 double PCSOGMMap::getAdaptiveValidRatio(double distance, double normalized_std_dev) const {
@@ -1043,13 +1363,7 @@ VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
                                               (double)(stats1.total_pixels + stats2.total_pixels);
             tatal_stats.pixels_after_ratio = (double)pixels_after / 
                                              (double)(stats1.total_pixels + stats2.total_pixels);
-
-            // 合并最大最小值
-            tatal_stats.min_depth = std::min(stats1.min_depth, stats2.min_depth);
-            tatal_stats.max_depth = std::max(stats1.max_depth, stats2.max_depth);
-
-            tatal_stats.projection_area = stats1.projection_area + stats2.projection_area;
-            
+            tatal_stats.pyramid_level = std::max(stats1.pyramid_level, stats2.pyramid_level);
             tatal_stats.has_valid_data = true;
         } else if (stats1.has_valid_data) {
             tatal_stats = stats1;
@@ -1083,55 +1397,46 @@ VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
     }
 
     // if (layer_type == LayerType::SUBVOXEL && 
-    //     center_camera.x() < 2) {
-    //     ROS_INFO_STREAM("voxel center" << voxel_center.transpose() 
-    //                  << " voxel dist min: " << voxel_dist_min 
-    //                  << " voxel dist max: " << voxel_dist_max
-    //                  << "mean_depth" << tatal_stats.mean_depth
-    //                  << "valid pixels: " << tatal_stats.valid_pixels
+    //     tatal_stats.valid_pixels < 5) {
+    //     // ROS_INFO_STREAM("voxel center" << voxel_center.transpose() 
+    //     //              << " voxel dist min: " << voxel_dist_min 
+    //     //              << " voxel dist max: " << voxel_dist_max
+    //     //              << "mean_depth" << tatal_stats.mean_depth
+    //     //              << "valid pixels: " << tatal_stats.valid_pixels
+    //     //              << "total pixels: " << tatal_stats.total_pixels);
+    //     ROS_INFO_STREAM("camera center" << center_camera.transpose() 
+    //                  << "before ratio: " << tatal_stats.pixels_before_ratio
+    //                  << "after ratio: " << tatal_stats.pixels_after_ratio
+    //                  << "in voxel ratio: " << tatal_stats.pixels_in_voxel_ratio
     //                  << "total pixels: " << tatal_stats.total_pixels);
     // }
 
-    // 1. 检查是否有有效数据
-    if (!tatal_stats.has_valid_data || tatal_stats.total_pixels == 0) {
+    // if (tatal_stats.pyramid_level == 0 && tatal_stats.std_dev > 0.1 && tatal_stats.total_pixels > min_sample_pixels_) {
+    //     ROS_INFO_STREAM("std_dev" << tatal_stats.std_dev
+    //                  << " mean_depth" << tatal_stats.mean_depth
+    //                  << " valid pixels: " << tatal_stats.valid_pixels
+    //                  << " total pixels: " << tatal_stats.total_pixels
+    //                  << " before ratio: " << tatal_stats.pixels_before_ratio
+    //                  << " after ratio: " << tatal_stats.pixels_after_ratio
+    //                  << " in voxel ratio: " << tatal_stats.pixels_in_voxel_ratio);
+    // }
+
+    if (tatal_stats.valid_pixels == tatal_stats.total_pixels && 
+        tatal_stats.valid_pixels > 0) {
+        return VoxelProjectionStatus::MATCHED;
+    }
+
+    if (!tatal_stats.has_valid_data || 
+         tatal_stats.std_dev > max_std_dev_ ||
+        (tatal_stats.pyramid_level == 0 && tatal_stats.total_pixels <= min_sample_pixels_)) {
         return VoxelProjectionStatus::NO_DATA;
     }
 
-    // 2. 检查采样密度是否足够
-    double sampling_density = (tatal_stats.projection_area > 0) ? 
-                             (double)tatal_stats.total_pixels / (double)tatal_stats.projection_area : 0.0;
-    
+    // if (!tatal_stats.has_valid_data || 
+    //     tatal_stats.total_pixels == 0) {
+    //     return VoxelProjectionStatus::NO_DATA;
+    // }
 
-    if (sampling_density < 0.5) {
-        return VoxelProjectionStatus::NO_VALID_DATA;
-    }
-
-    // 3. 如果没有有效深度像素，仍然可以根据历史逻辑判断
-    if (tatal_stats.total_pixels == 0) {
-        return VoxelProjectionStatus::NO_DATA;
-    }
-
-
-    // 4. 基于深度范围的新判断逻辑
-    if (tatal_stats.min_depth > 0.0 && tatal_stats.max_depth > 0.0) {
-        // 如果投影区域的最小深度大于体素最大距离，则体素是空闲的
-        if (tatal_stats.min_depth > voxel_dist_max) {
-            return VoxelProjectionStatus::FREE;
-        }
-        
-        // 如果投影区域的最大深度小于体素最小距离，则体素被遮挡
-        if (tatal_stats.max_depth < voxel_dist_min) {
-            return VoxelProjectionStatus::OCCLUDED;
-        }
-        
-        // 如果深度范围有交叉，则认为匹配
-        if (tatal_stats.min_depth <= voxel_dist_max && tatal_stats.max_depth >= voxel_dist_min) {
-            return VoxelProjectionStatus::MATCHED;
-        }
-    }
-
-    return VoxelProjectionStatus::NOT_MATCHED;
-    
     if (tatal_stats.valid_pixels == 0) {
         if (tatal_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
             return VoxelProjectionStatus::OCCLUDED;
@@ -1495,6 +1800,9 @@ bool PCSOGMMap::switchLayerWithProjectWithUpdateGlobal(int block_idx, const Eige
     if (block->layer_ >= target_layer) {
         return true;
     }
+    // else if (block->layer_ == target_layer) {
+    //     return true;
+    // }
     
     // 存储当前占据值和层级信息，用于记录变化
     float current_occupancy = block->occupancy_value_;
@@ -1678,12 +1986,24 @@ bool PCSOGMMap::switchLayerWithProjectWithUpdateGlobal(int block_idx, const Eige
 void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_image, 
                                                   const Eigen::Matrix3d &R_C_2_W, 
                                                   const Eigen::Vector3d &T_C_2_W) {
+    DEBUG_VERBOSE("========== voxelPolarProjectionProcessWithRaycast START ==========");
+    DEBUG_VERBOSE("Thread ID: " + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
+    DEBUG_VERBOSE("Input parameters:");
+    DEBUG_VERBOSE("- Depth image: " + std::to_string(depth_image.rows) + "x" + std::to_string(depth_image.cols) + 
+              ", type: " + std::to_string(depth_image.type()));
+    DEBUG_VERBOSE("- Free blocks: " + std::to_string(free_blocks_.size()));
+    DEBUG_VERBOSE("- Occupied blocks: " + std::to_string(occ_blocks_.size()));
+    DEBUG_VERBOSE("- Projection threads: " + std::to_string(num_projection_threads_));
+
     Eigen::Matrix3d R_W_2_C = R_C_2_W.transpose();
     Eigen::Vector3d T_W_2_C = -R_W_2_C * T_C_2_W;
 
     // 1. 处理自由空间块 - 多线程
+    DEBUG_VERBOSE("========== Processing FREE blocks ==========");
     int free_count = free_blocks_.size();
     int blocks_per_thread = (free_count + num_projection_threads_ - 1) / num_projection_threads_;
+    
+    DEBUG_VERBOSE("Free blocks count: " + std::to_string(free_count) + ", blocks per thread: " + std::to_string(blocks_per_thread));
     
     std::vector<std::thread> free_threads;
     free_threads.reserve(num_projection_threads_);
@@ -1699,6 +2019,7 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
         
         free_threads.emplace_back([this,
             &depth_image, &R_W_2_C, &T_W_2_C, &T_C_2_W, start_idx, end_idx, t]() {
+            DEBUG_ALL("Thread " + std::to_string(t) + " Processing free blocks [" + std::to_string(start_idx) + ", " + std::to_string(end_idx) + ")");
             for (size_t i = start_idx; i < end_idx; ++i) {
                 int block_idx = free_blocks_[i];
                 
@@ -1942,15 +2263,21 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
     }
     
     // 等待所有自由空间线程完成
-    for (auto& thread : free_threads) {
-        if (thread.joinable()) {
-            thread.join();
+    DEBUG_VERBOSE("Waiting for " + std::to_string(free_threads.size()) + " free block threads to complete...");
+    for (size_t i = 0; i < free_threads.size(); ++i) {
+        if (free_threads[i].joinable()) {
+            free_threads[i].join();
+            DEBUG_VERBOSE("Free thread " + std::to_string(i) + " completed");
         }
     }
+    DEBUG_VERBOSE("========== All FREE block threads completed ==========");
     
     // 2. 处理占据块部分 - 类似的优化
+    DEBUG_VERBOSE("========== Processing OCCUPIED blocks ==========");
     int occ_count = occ_blocks_.size();
     blocks_per_thread = (occ_count + num_projection_threads_ - 1) / num_projection_threads_;
+    
+    DEBUG_VERBOSE("Occupied blocks count: " + std::to_string(occ_count) + ", blocks per thread: " + std::to_string(blocks_per_thread));
     
     std::vector<std::thread> occ_threads;
     occ_threads.reserve(num_projection_threads_);
@@ -1965,33 +2292,39 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
         
         occ_threads.emplace_back([this,
             &depth_image, &R_W_2_C, &T_W_2_C, &T_C_2_W, start_idx, end_idx, t]() {
+            DEBUG_ALL("Thread " + std::to_string(t) + " Processing occupied blocks [" + std::to_string(start_idx) + ", " + std::to_string(end_idx) + ")");
             for (size_t i = start_idx; i < end_idx; ++i) {
                 int block_idx = occ_blocks_[i];
                 
                 if (block_idx < 0 || block_idx >= blocks_.size()) {
+                    DEBUG_WARNING("Thread " + std::to_string(t) + " Invalid block_idx " + std::to_string(block_idx) + " at position " + std::to_string(i));
                     continue;
                 }
                 
                 Block* block = nullptr;
                 Eigen::Vector3i block_grid_idx;
                 Eigen::Vector3d block_center;
-                bool was_free = false;
                 
                 // 第一次加锁：获取块信息并执行层级切换
                 {
                     std::lock_guard<std::mutex> lock(block_mutex_[block_idx % NUM_BLOCK_MUTEXES]);
                     block = blocks_[block_idx];
                     if (block == nullptr) {
+                        DEBUG_WARNING("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " is null, skipping");
                         continue;
                     }
                     
-                    was_free = block->is_free_;
                     block_grid_idx = linearToBlockIdx(block_idx);
                     blockIdxToWorld(block_grid_idx, block_center);
+                    
+                    DEBUG_ALL("Thread " + std::to_string(t) + " Processing block " + std::to_string(block_idx) + 
+                              " at position (" + std::to_string(block_center.x()) + ", " + std::to_string(block_center.y()) + ", " + std::to_string(block_center.z()) + ")" + 
+                              " layer: " + std::to_string(static_cast<int>(block->layer_)));
                     
                     bool need_update = switchLayerWithProjectWithUpdateGlobal(block_idx, T_C_2_W, depth_image, R_W_2_C, T_W_2_C);
                     
                     if (!need_update) {
+                        DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " doesn't need update, skipping projection");
                         {
                             std::lock_guard<std::mutex> active_lock(active_indices_mutex_);
                             if (!block->is_free()) {
@@ -2006,17 +2339,24 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                     // 重新获取块引用
                     block = blocks_[block_idx];
                     if (block == nullptr) {
+                        DEBUG_WARNING("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " became null after layer switch");
                         continue;
                     }
+                    
+                    DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + 
+                              " after layer switch - layer: " + std::to_string(static_cast<int>(block->layer_)) + 
+                              " is_free: " + std::to_string(block->is_free()));
                 }
                 
                 // 无锁区域：进行投影计算
+                DEBUG_ALL("Thread " + std::to_string(t) + " Starting projection calculation for block " + std::to_string(block_idx));
                 std::vector<VoxelProjectionResult> voxel_results;
                 std::vector<SubVoxelProjectionResult> subvoxel_results;
                 bool block_updated = false;
                 
                 if (block->layer_ == LayerType::VOXEL && block->is_voxel_allocated_) {
                     voxel_results.reserve(block->voxels_.size());
+                    DEBUG_ALL("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - processing VOXEL layer with " + std::to_string(block->voxels_.size()) + " voxels");
                     
                     for (int vox_idx = 0; vox_idx < block->voxels_.size(); ++vox_idx) {
                         if (block->voxels_[vox_idx] != nullptr) {
@@ -2031,8 +2371,11 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                             voxel_results.push_back({vox_idx, status});
                         }
                     }
+                    DEBUG_ALL("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - completed voxel projections: " + std::to_string(voxel_results.size()));
                 } else if (block->layer_ == LayerType::SUBVOXEL && block->is_voxel_allocated_) {
                     subvoxel_results.reserve(total_voxel_in_block_ * total_subvoxel_in_voxel_);
+                    DEBUG_ALL("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - processing SUBVOXEL layer");
+                    int processed_subvoxels = 0;
                     for (int vox_idx = 0; vox_idx < block->voxels_.size(); ++vox_idx) {
                         Voxel* voxel = block->voxels_[vox_idx];
                         if (voxel != nullptr && voxel->is_subvoxel_allocated_) {
@@ -2059,6 +2402,7 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                                                                                 MIN_VALID_RATIO_SUB_, depth_threshold_subvoxel_);
                                     
                                     subvoxel_results.push_back({vox_idx, subvox_idx, status});
+                                    processed_subvoxels++;
                                 }
                             }
                             // else if(){
@@ -2070,21 +2414,27 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                             // }
                         }
                     }
+                    DEBUG_ALL("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - completed subvoxel projections: " + std::to_string(processed_subvoxels));
                 }
                 
                 // 第二次加锁：应用计算结果
+                DEBUG_ALL("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - applying projection results (voxels: " + std::to_string(voxel_results.size()) + ", subvoxels: " + std::to_string(subvoxel_results.size()) + ")");
                 {
                     std::lock_guard<std::mutex> lock(block_mutex_[block_idx % NUM_BLOCK_MUTEXES]);
                     
                     // 验证块状态
                     if (blocks_[block_idx] != block || block == nullptr) {
+                        DEBUG_WARNING("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " state changed during projection, skipping result application");
                         continue;
                     }
                     
                     // 应用计算结果
                     if (block->layer_ == LayerType::BLOCK) {
+                        DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - updating BLOCK layer occupancy");
                         updateOccupancyValue(block->occupancy_value_, block->is_free_, prob_hit_log_);
                     } else if (block->layer_ == LayerType::VOXEL) {
+                        DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - updating VOXEL layer, processing " + std::to_string(voxel_results.size()) + " voxel results");
+                        int updated_voxels = 0;
                         for (const auto& result : voxel_results) {
                             if (result.index < block->voxels_.size() && block->voxels_[result.index] != nullptr) {
                                 Voxel* voxel = block->voxels_[result.index];
@@ -2100,20 +2450,26 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                                     case VoxelProjectionStatus::FREE:
                                     
                                         updateOccupancyValue(voxel->occupancy_value_, voxel->is_free_, prob_miss_log_);
+                                        updated_voxels++;
                                         break;
                                     case VoxelProjectionStatus::MATCHED:
                                     
                                         updateOccupancyValue(voxel->occupancy_value_, voxel->is_free_, prob_hit_log_);
                                         block_updated = true;
+                                        updated_voxels++;
                                         break;
                                 }
                             }
                         }
+                        DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - updated " + std::to_string(updated_voxels) + " voxels");
                         
                         if (block_updated) {
+                            DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - propagating voxel layer occupancy up");
                             propagateOccupancyUp(block);
                         }
                     } else if (block->layer_ == LayerType::SUBVOXEL) {
+                        DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - updating SUBVOXEL layer, processing " + std::to_string(subvoxel_results.size()) + " subvoxel results");
+                        int updated_subvoxels = 0;
                         for (const auto& result : subvoxel_results) {
                             if (result.voxel_index < block->voxels_.size() && 
                                 block->voxels_[result.voxel_index] != nullptr &&
@@ -2134,6 +2490,7 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                                             float new_value = value + prob_miss_log_;
                                             value = std::min(std::max(new_value, clamp_min_log_), clamp_max_log_);
                                             block_updated = true;
+                                            updated_subvoxels++;
                                         }
                                         break;
                                     case VoxelProjectionStatus::MATCHED:
@@ -2141,13 +2498,16 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                                             float new_value = value + prob_hit_log_;
                                             value = std::min(std::max(new_value, clamp_min_log_), clamp_max_log_);
                                             block_updated = true;
+                                            updated_subvoxels++;
                                         }
                                         break;
                                 }
                             }
                         }
+                        DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - updated " + std::to_string(updated_subvoxels) + " subvoxels");
                         
                         if (block_updated) {
+                            DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - propagating subvoxel layer occupancy up");
                             propagateOccupancyUp(block);
                         }
                     }
@@ -2161,21 +2521,29 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
                             active_block_indices_.erase(block_idx);
                         }
                     }
+                    
+                    DEBUG_VERBOSE("Thread " + std::to_string(t) + " Block " + std::to_string(block_idx) + " - completed processing, is_free: " + std::to_string(block->is_free()));
                 }
             }
+            DEBUG_ALL("Thread " + std::to_string(t) + " completed processing " + std::to_string(end_idx - start_idx) + " occupied blocks");
         });
     }
     
     // 等待所有占据块线程完成
-    for (auto& thread : occ_threads) {
-        if (thread.joinable()) {
-            thread.join();
+    DEBUG_VERBOSE("Waiting for " + std::to_string(occ_threads.size()) + " occupied block threads to complete...");
+    for (size_t i = 0; i < occ_threads.size(); ++i) {
+        if (occ_threads[i].joinable()) {
+            occ_threads[i].join();
+            DEBUG_VERBOSE("Occupied thread " + std::to_string(i) + " completed");
         }
     }
+    DEBUG_VERBOSE("========== All OCCUPIED block threads completed ==========");
 
     // 清空处理过的块列表
+    DEBUG_VERBOSE("Clearing processed block lists (free: " + std::to_string(free_blocks_.size()) + ", occ: " + std::to_string(occ_blocks_.size()) + ")");
     free_blocks_.clear();
     occ_blocks_.clear();
+    DEBUG_VERBOSE("voxelPolarProjectionProcessWithRaycast completed - Thread ID: " + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
 }
 
 // 将多层级体素转换为ROS消息
@@ -2295,11 +2663,40 @@ DepthPatchStats PCSOGMMap::getDepthPatchStatsFromPyramid(int level,
         stats.has_valid_data = false;
         return stats;
     }
+
+    stats.pyramid_level = level;
     
     const cv::Mat& depth_image = depth_pyramid_.depth_levels[level];
     double scale_factor = depth_pyramid_.scale_factors[level];
     int level_width = depth_pyramid_.level_sizes[level].first;
     int level_height = depth_pyramid_.level_sizes[level].second;
+    
+    // 安全裁剪：确保用于积分图的原图坐标在有效范围内
+    // 注意：积分图大小为 (rows+1) x (cols+1)，但这里传入的是原图索引，需要限制在 [0, cols-1] / [0, rows-1]
+    int orig_width = depth_width_;
+    int orig_height = depth_height_;
+    
+    // 如果原图宽高未初始化，回退到当前层级尺寸的上采样估计，避免非法访问
+    if (orig_width <= 0 || orig_height <= 0) {
+        orig_width = level_width;
+        orig_height = level_height;
+    }
+    
+    // 规范化区间：确保 min <= max
+    if (min_u > max_u) std::swap(min_u, max_u);
+    if (min_v > max_v) std::swap(min_v, max_v);
+    
+    // 裁剪到合法范围
+    min_u = std::max(0, std::min(min_u, orig_width - 1));
+    max_u = std::max(0, std::min(max_u, orig_width - 1));
+    min_v = std::max(0, std::min(min_v, orig_height - 1));
+    max_v = std::max(0, std::min(max_v, orig_height - 1));
+    
+    // 如果裁剪后区间为空，直接返回无效数据
+    if (min_u > max_u || min_v > max_v) {
+        stats.has_valid_data = false;
+        return stats;
+    }
     
     // 将原图坐标转换到当前层级坐标
     int scaled_min_u = static_cast<int>(min_u * scale_factor);
@@ -2315,21 +2712,27 @@ DepthPatchStats PCSOGMMap::getDepthPatchStatsFromPyramid(int level,
     
     // **使用原始积分图计算均值和标准差（所有层级都使用这个方法）**
     if (integral_images_ready_) {
-        // 使用原图坐标在积分图中计算统计值
-        double sum = depth_integral_.at<double>(max_v+1, max_u+1) 
-                   - depth_integral_.at<double>(max_v+1, min_u)
-                   - depth_integral_.at<double>(min_v, max_u+1)
-                   + depth_integral_.at<double>(min_v, min_u);
+        // 将原图索引转换为积分图安全索引（+1，并裁剪到边界）
+        int ii_min_u = std::max(0, std::min(min_u, depth_integral_.cols - 1));
+        int ii_max_u = std::max(0, std::min(max_u + 1, depth_integral_.cols - 1));
+        int ii_min_v = std::max(0, std::min(min_v, depth_integral_.rows - 1));
+        int ii_max_v = std::max(0, std::min(max_v + 1, depth_integral_.rows - 1));
+
+        // 使用积分图计算统计值（注意积分图第一行/列是0前缀）
+        double sum = depth_integral_.at<double>(ii_max_v, ii_max_u) 
+                   - depth_integral_.at<double>(ii_max_v, ii_min_u)
+                   - depth_integral_.at<double>(ii_min_v, ii_max_u)
+                   + depth_integral_.at<double>(ii_min_v, ii_min_u);
                    
-        double squared_sum = depth_squared_integral_.at<double>(max_v+1, max_u+1)
-                           - depth_squared_integral_.at<double>(max_v+1, min_u)
-                           - depth_squared_integral_.at<double>(min_v, max_u+1)
-                           + depth_squared_integral_.at<double>(min_v, min_u);
+        double squared_sum = depth_squared_integral_.at<double>(ii_max_v, ii_max_u)
+                           - depth_squared_integral_.at<double>(ii_max_v, ii_min_u)
+                           - depth_squared_integral_.at<double>(ii_min_v, ii_max_u)
+                           + depth_squared_integral_.at<double>(ii_min_v, ii_min_u);
                            
-        int valid_count_integral = depth_valid_count_.at<int>(max_v+1, max_u+1)
-                                 - depth_valid_count_.at<int>(max_v+1, min_u)
-                                 - depth_valid_count_.at<int>(min_v, max_u+1)
-                                 + depth_valid_count_.at<int>(min_v, min_u);
+        int valid_count_integral = depth_valid_count_.at<int>(ii_max_v, ii_max_u)
+                                 - depth_valid_count_.at<int>(ii_max_v, ii_min_u)
+                                 - depth_valid_count_.at<int>(ii_min_v, ii_max_u)
+                                 + depth_valid_count_.at<int>(ii_min_v, ii_min_u);
         
         if (valid_count_integral > 0) {
             stats.has_valid_data = true;
@@ -2370,6 +2773,7 @@ DepthPatchStats PCSOGMMap::getDepthPatchStatsFromPyramid(int level,
             if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
                 total_sampled++;
                 
+                
                 if (pixel_depth < voxel_z_min) {
                     pixels_before_count++;
                 } else if (pixel_depth > voxel_z_max) {
@@ -2381,12 +2785,28 @@ DepthPatchStats PCSOGMMap::getDepthPatchStatsFromPyramid(int level,
         }
     }
     
+    // if(level >= 1 && total_sampled < 16){
+    //     ROS_INFO_STREAM("total_sampled: " << total_sampled 
+    //                      << ", scaled to level: " << level
+    //                      << "mean_depth: " << stats.mean_depth);
+    // }
+
+    double upscale_factor = upscale_factor_[level];
+
     // 计算比例统计量
     if (total_sampled > 0) {
         stats.pixels_before_ratio = static_cast<double>(pixels_before_count) / total_sampled;
         stats.pixels_after_ratio = static_cast<double>(pixels_after_count) / total_sampled;
         stats.pixels_in_voxel_ratio = static_cast<double>(pixels_in_voxel_count) / total_sampled;
         stats.valid_pixels = pixels_in_voxel_count;
+        stats.total_pixels = total_sampled;
+
+        if (level > 0) {
+            stats.valid_pixels *= upscale_factor;
+            stats.total_pixels *= upscale_factor;
+        }
+
+        stats.has_valid_data = true;
     } else {
         // 如果当前层级没有有效像素，但积分图有统计信息，则设置默认比例
         stats.pixels_before_ratio = 0.0;
@@ -2398,56 +2818,27 @@ DepthPatchStats PCSOGMMap::getDepthPatchStatsFromPyramid(int level,
     return stats;
 }
 
-DepthPatchStats PCSOGMMap::getDepthPatchStatsFromIntegral(const cv::Mat &depth_image,
-    int min_u, int max_u, int min_v, int max_v, 
-    double voxel_z_min, double voxel_z_max) {
+DepthPatchStats PCSOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
+                                         int min_u, int max_u, int min_v, int max_v,
+                                         double voxel_z_min, double voxel_z_max) {
+                                            
+    // 计算投影区域面积
+    int projection_area = (max_u - min_u + 1) * (max_v - min_v + 1);
     
+    // **优先使用金字塔版本**
+    if (pyramid_ready_) {
+        int pyramid_level = selectPyramidLevel(projection_area);
+        return getDepthPatchStatsFromPyramid(pyramid_level, min_u, max_u, min_v, max_v, 
+                                           voxel_z_min, voxel_z_max);
+    }
+
     DepthPatchStats stats = {};
     
-    // 确保坐标在图像范围内
-    min_u = std::max(0, min_u);
-    max_u = std::min(max_u, depth_width_ - 1);
-    min_v = std::max(0, min_v);
-    max_v = std::min(max_v, depth_height_ - 1);
-    
-    // 使用积分图像计算区域统计值
-    double sum = depth_integral_.at<double>(max_v+1, max_u+1) 
-               - depth_integral_.at<double>(max_v+1, min_u)
-               - depth_integral_.at<double>(min_v, max_u+1)
-               + depth_integral_.at<double>(min_v, min_u);
-               
-    double squared_sum = depth_squared_integral_.at<double>(max_v+1, max_u+1)
-                       - depth_squared_integral_.at<double>(max_v+1, min_u)
-                       - depth_squared_integral_.at<double>(min_v, max_u+1)
-                       + depth_squared_integral_.at<double>(min_v, min_u);
-                       
-    int valid_count = depth_valid_count_.at<int>(max_v+1, max_u+1)
-                    - depth_valid_count_.at<int>(max_v+1, min_u)
-                    - depth_valid_count_.at<int>(min_v, max_u+1)
-                    + depth_valid_count_.at<int>(min_v, min_u);
-    
-    // 计算统计值
-    if (valid_count == 0) {
-        stats.has_valid_data = false;
-        return stats;
-    }
-    
-    stats.has_valid_data = true;
-    stats.total_pixels = (max_u - min_u + 1) * (max_v - min_v + 1);
-    stats.valid_pixels = valid_count;
-    stats.mean_depth = sum / valid_count;
-    
-    // 计算标准差
-    double variance = (squared_sum / valid_count) - (stats.mean_depth * stats.mean_depth);
-    stats.std_dev = std::sqrt(std::max(0.0, variance));  // 确保不会因为浮点误差而产生负值
-    
-    // 对于min_depth和max_depth，以及在体素深度范围内的像素数量
-    // 这些需要实际扫描区域，但我们可以使用稀疏采样来提高效率
-    
-    // 采样步长
+    // 步骤 1: 执行高效的自适应采样
     int patch_width = max_u - min_u + 1;
     int patch_height = max_v - min_v + 1;
     int total_pixels_in_patch = patch_width * patch_height;
+    
     // 根据总体素数量自适应选择采样比例
     double sampling_ratio;
     if (total_pixels_in_patch <= 50) {
@@ -2473,107 +2864,6 @@ DepthPatchStats PCSOGMMap::getDepthPatchStatsFromIntegral(const cv::Mat &depth_i
     step_u = std::min(step_u, patch_width);
     step_v = std::min(step_v, patch_height);
     
-    // 初始化比例计数器
-    int pixels_before_count = 0;
-    int pixels_after_count = 0;
-    int pixels_in_voxel_count = 0;
-    int total_sampled_pixels = 0;
-    int row_offset = 0;
-    
-    // 采样计算比例
-    for (int v = min_v; v <= max_v; v += step_v) {
-        if (v < 0 || v >= depth_height_) continue;
-        
-        const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
-        int start_u = min_u + (row_offset % step_u);
-        
-        for (int u = start_u; u <= max_u; u += step_u) {
-            if (u < 0 || u >= depth_width_) continue;
-            
-            double pixel_depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
-            
-            if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
-                total_sampled_pixels++;
-                
-                if (pixel_depth < voxel_z_min) {
-                    pixels_before_count++;
-                } else if (pixel_depth > voxel_z_max) {
-                    pixels_after_count++;
-                } else {
-                    pixels_in_voxel_count++;
-                }
-            }
-        }
-        row_offset++;
-    }
-    
-    // 计算比例统计量
-    if (total_sampled_pixels > 0) {
-        stats.pixels_before_ratio = static_cast<double>(pixels_before_count) / total_sampled_pixels;
-        stats.pixels_after_ratio = static_cast<double>(pixels_after_count) / total_sampled_pixels;
-        stats.pixels_in_voxel_ratio = static_cast<double>(pixels_in_voxel_count) / total_sampled_pixels;
-        stats.valid_pixels = pixels_in_voxel_count;
-    }
-    
-    return stats;
-}
-
-DepthPatchStats PCSOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
-                                         int min_u, int max_u, int min_v, int max_v,
-                                         double voxel_z_min, double voxel_z_max) {
-                                            
-    // 计算投影区域面积
-    int projection_area = (max_u - min_u + 1) * (max_v - min_v + 1);
-    
-    // **优先使用金字塔版本**
-    if (pyramid_ready_) {
-        int pyramid_level = selectPyramidLevel(projection_area);
-        return getDepthPatchStatsFromPyramid(pyramid_level, min_u, max_u, min_v, max_v, 
-                                           voxel_z_min, voxel_z_max);
-    }
-
-    // 如果积分图像已准备好，使用积分图像版本
-    if (integral_images_ready_) {
-        return getDepthPatchStatsFromIntegral(depth_image, min_u, max_u, min_v, max_v, voxel_z_min, voxel_z_max);
-    }
-
-    DepthPatchStats stats = {};
-
-    stats.projection_area = projection_area;
-    
-    // 步骤 1: 执行高效的自适应采样
-    int patch_width = max_u - min_u + 1;
-    int patch_height = max_v - min_v + 1;
-    int total_pixels_in_patch = patch_width * patch_height;
-    
-    // 根据总体素数量自适应选择采样比例
-    double sampling_ratio = 1.0;
-    // if (total_pixels_in_patch <= 50) {
-    //     sampling_ratio = 1.0; // 极小范围：全采样
-    // } else if (total_pixels_in_patch <= 100) {
-    //     sampling_ratio = 0.64;  // 小范围：高采样率
-    // } else if (total_pixels_in_patch <= 500) {
-    //     sampling_ratio = 0.32;  // 中等范围：中等采样率
-    // } else if (total_pixels_in_patch <= 1000) {
-    //     sampling_ratio = 0.24; // 大范围：低采样率
-    // } else {
-    //     sampling_ratio = 0.16; // 超大范围：很低采样率
-    // }
-    
-    // 计算采样步长
-    int target_sample_count = static_cast<int>(total_pixels_in_patch * sampling_ratio);
-    target_sample_count = std::max(target_sample_count, 1);
-    
-    // double target_samples_per_dim = sqrt(static_cast<double>(target_sample_count));
-    // int step_u = std::max(1, static_cast<int>(patch_width / target_samples_per_dim + 0.5));
-    // int step_v = std::max(1, static_cast<int>(patch_height / target_samples_per_dim + 0.5));
-
-    int step_u = std::max(1, static_cast<int>(std::sqrt(1.0 / sampling_ratio)));
-    int step_v = std::max(1, static_cast<int>(std::sqrt(1.0 / sampling_ratio)));
-    
-    step_u = std::min(step_u, patch_width);
-    step_v = std::min(step_v, patch_height);
-    
     // 预分配内存，避免push_back的重复分配
     std::vector<double> total_depths;
     total_depths.reserve(target_sample_count);
@@ -2583,10 +2873,6 @@ DepthPatchStats PCSOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
     int pixels_after_count = 0;
     int pixels_in_voxel_count = 0;
     int total_sampled_pixels = 0;
-
-    // 初始化最大最小值
-    stats.min_depth = std::numeric_limits<double>::max();
-    stats.max_depth = std::numeric_limits<double>::lowest();
     
     for (int v = min_v; v <= max_v; v += step_v) {
         if (v < 0 || v >= depth_height_) continue;
@@ -2608,10 +2894,6 @@ DepthPatchStats PCSOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
             if (pixel_depth > depth_mindist_ && pixel_depth < depth_maxdist_) {
                 total_sampled_pixels++;
                 total_depths.push_back(pixel_depth);
-
-                // 更新最大最小值
-                stats.min_depth = std::min(stats.min_depth, pixel_depth);
-                stats.max_depth = std::max(stats.max_depth, pixel_depth);
                 
                 // 基于比例的分类：检查像素相对体素深度范围的位置
                 if (pixel_depth < voxel_z_min) {
@@ -2629,9 +2911,6 @@ DepthPatchStats PCSOGMMap::getDepthPatchStats(const cv::Mat &depth_image,
     // 计算统计信息
     if (total_depths.empty() || total_sampled_pixels == 0) {
         stats.has_valid_data = false;
-        // 重置最大最小值为默认值
-        stats.min_depth = 0.0;
-        stats.max_depth = 0.0;
         return stats;
     }
     
@@ -2944,11 +3223,12 @@ bool PCSOGMMap::saveSemanticKittiVoxels(const std::string& base_directory,
     grid_origin.y() = sensor_pos.y() - (grid_y * voxel_size) / 2.0;
     grid_origin.z() = sensor_pos.z() - (grid_z * voxel_size) / 2.0;
     
-    std::cout << "[SemanticKITTI] Saving voxel grid centered at sensor position: " 
-              << sensor_pos.transpose() << std::endl;
-    std::cout << "[SemanticKITTI] Grid origin: " << grid_origin.transpose() << std::endl;
-    std::cout << "[SemanticKITTI] Grid size: " << grid_x << "x" << grid_y << "x" << grid_z 
-              << ", voxel size: " << voxel_size << "m" << std::endl;
+    DEBUG_VERBOSE("[SemanticKITTI] Saving voxel grid centered at sensor position: " 
+               + std::to_string(sensor_pos.x()) + ", " + std::to_string(sensor_pos.y()) + ", " + std::to_string(sensor_pos.z()));
+    DEBUG_VERBOSE("[SemanticKITTI] Grid origin: " 
+                  + std::to_string(grid_origin.x()) + ", " + std::to_string(grid_origin.y()) + ", " + std::to_string(grid_origin.z()));
+    DEBUG_VERBOSE("[SemanticKITTI] Grid size: " + std::to_string(grid_x) + "x" + std::to_string(grid_y) + "x" + std::to_string(grid_z) 
+               + ", voxel size: " + std::to_string(voxel_size) + "m");
     
     int filled_voxels = 0;
     
@@ -2975,8 +3255,8 @@ bool PCSOGMMap::saveSemanticKittiVoxels(const std::string& base_directory,
         }
     }
     
-    std::cout << "[SemanticKITTI] Filled " << filled_voxels << " out of " 
-              << (grid_x * grid_y * grid_z) << " voxels" << std::endl;
+    DEBUG_VERBOSE("[SemanticKITTI] Filled " + std::to_string(filled_voxels) + " out of " 
+               + std::to_string(grid_x * grid_y * grid_z) + " voxels");
     
     // 打包成二进制位
     std::vector<unsigned char> binary_data;
@@ -2994,7 +3274,7 @@ bool PCSOGMMap::saveSemanticKittiVoxels(const std::string& base_directory,
     }
     
     // 写入二进制文件
-    std::cout << "[SemanticKITTI] Writing to file: " << filename << std::endl;
+    DEBUG_VERBOSE("[SemanticKITTI] Writing to file: " + filename);
     std::ofstream file(filename, std::ios::binary);
     if (!file.is_open()) {
         std::cerr << "[SemanticKITTI] ERROR: Cannot open file " << filename << std::endl;
@@ -3012,7 +3292,7 @@ bool PCSOGMMap::saveSemanticKittiVoxels(const std::string& base_directory,
     
     file.close();
     
-    std::cout << "[SemanticKITTI] Successfully saved voxel grid to " << filename << std::endl;
+    DEBUG_VERBOSE("[SemanticKITTI] Successfully saved voxel grid to " + filename);
     
     return true;
 }
@@ -3075,7 +3355,7 @@ bool PCSOGMMap::createDirectoryIfNotExists(const std::string& path) {
             case EEXIST:
                 // 如果目录已存在，这实际上是成功的
                 if (stat(path.c_str(), &info) == 0 && (info.st_mode & S_IFDIR)) {
-                    std::cout << "[SemanticKITTI] Directory already exists: " << path << std::endl;
+                    DEBUG_VERBOSE("[SemanticKITTI] Directory already exists: " + path);
                     return true;
                 }
                 break;
@@ -3089,33 +3369,48 @@ bool PCSOGMMap::createDirectoryIfNotExists(const std::string& path) {
         return false;
     }
     
-    std::cout << "[SemanticKITTI] Successfully created directory: " << path << std::endl;
+    DEBUG_VERBOSE("[SemanticKITTI] Successfully created directory: " + path);
     return true;
 }
 
 void PCSOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
-    depth_pyramid_.clear();
+    DEBUG_VERBOSE("PCSOGMMap::buildDepthPyramid started");
     
-    // 第0层：原始图像
-    depth_pyramid_.depth_levels.push_back(depth_image.clone());
-    depth_pyramid_.scale_factors.push_back(1.0);
-    depth_pyramid_.level_sizes.push_back({depth_image.cols, depth_image.rows});
-    
-    // 构建金字塔的其他层级
-    cv::Mat current_level = depth_image.clone();
-    
-    for (int level = 1; level < depth_pyramid_.max_levels; ++level) {
-        cv::Mat next_level;
-        int new_width = current_level.cols / 2;
-        int new_height = current_level.rows / 2;
+    try {
+        depth_pyramid_.clear();
         
-        // 防止尺寸过小
-        if (new_width < min_width_pixels_ || new_height < min_height_pixels_) {
-            break;
-        }
+        // 第0层：原始图像
+        DEBUG_VERBOSE("Creating level 0 (original image): " 
+                      + std::to_string(depth_image.cols) + "x" + std::to_string(depth_image.rows));
+        depth_pyramid_.depth_levels.push_back(depth_image.clone());
+        depth_pyramid_.scale_factors.push_back(1.0);
+        depth_pyramid_.level_sizes.push_back({depth_image.cols, depth_image.rows});
+        
+        // 构建金字塔的其他层级
+        cv::Mat current_level = depth_image.clone();
+        
+        for (int level = 1; level < depth_pyramid_.max_levels; ++level) {
+            cv::Mat next_level;
+            int new_width = current_level.cols / 2;
+            int new_height = current_level.rows / 2;
+            
+            DEBUG_VERBOSE("Building level " + std::to_string(level) + " -> " 
+                          + std::to_string(new_width) + "x" + std::to_string(new_height));
+            
+            // 防止尺寸过小
+            if (new_width < min_width_pixels_ || new_height < min_height_pixels_) {
+                DEBUG_VERBOSE("Level " + std::to_string(level) + " too small, stopping pyramid construction");
+                break;
+            }
         
         // 使用均值池化进行下采样
-        poolDepthImage(current_level, next_level, new_width, new_height);
+        try {
+            poolDepthImage(current_level, next_level, new_width, new_height);
+            DEBUG_VERBOSE("Level " + std::to_string(level) + " created successfully");
+        } catch (const std::exception& e) {
+            std::cerr << "[ERROR] Failed to pool depth image for level " << level << ": " << e.what() << std::endl;
+            break;
+        }
         
         depth_pyramid_.depth_levels.push_back(next_level);
         depth_pyramid_.scale_factors.push_back(1.0 / (1 << level)); // 2^(-level)
@@ -3123,10 +3418,16 @@ void PCSOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
         
         current_level = next_level;
     }
-    // std::cout << "[PCSOGMMap] Depth pyramid built with " << depth_pyramid_.depth_levels.size() 
-    //           << " levels." << std::endl;
+    
+    DEBUG_VERBOSE("Depth pyramid built with " + std::to_string(depth_pyramid_.depth_levels.size()) 
+               + " levels successfully!");
     
     pyramid_ready_ = true;
+    
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Exception in buildDepthPyramid: " << e.what() << std::endl;
+        pyramid_ready_ = false;
+    }
 }
 
 
@@ -3178,14 +3479,81 @@ void PCSOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
 //     }
 // }
 
+// void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
+//     dst.create(dst_height, dst_width, CV_16U);
+    
+//     double scale_x = static_cast<double>(src.cols) / dst_width;
+//     double scale_y = static_cast<double>(src.rows) / dst_height;
+    
+//     for (int y = 0; y < dst_height; ++y) {
+//         uint16_t* dst_row = dst.ptr<uint16_t>(y);
+        
+//         for (int x = 0; x < dst_width; ++x) {
+//             // 计算源图像中对应的区域
+//             int src_x_start = static_cast<int>(x * scale_x);
+//             int src_x_end = static_cast<int>((x + 1) * scale_x);
+//             int src_y_start = static_cast<int>(y * scale_y);
+//             int src_y_end = static_cast<int>((y + 1) * scale_y);
+            
+//             // 确保边界安全
+//             src_x_end = std::min(src_x_end, src.cols);
+//             src_y_end = std::min(src_y_end, src.rows);
+            
+//             // 使用最小池化：寻找区域内的最小有效深度值
+//             uint16_t min_depth_val = 0;
+//             bool found_valid = false;
+            
+//             for (int sy = src_y_start; sy < src_y_end; ++sy) {
+//                 const uint16_t* src_row = src.ptr<uint16_t>(sy);
+//                 for (int sx = src_x_start; sx < src_x_end; ++sx) {
+//                     uint16_t depth_val = src_row[sx];
+//                     double depth = static_cast<double>(depth_val) * inv_depth_scaling_factor_;
+                    
+//                     // 检查是否为有效深度值
+//                     if (depth > depth_mindist_ && depth < depth_maxdist_) {
+//                         std::cout << "Depth value" 
+//                                   << depth_val << std::endl;
+//                         if (!found_valid || depth_val < min_depth_val) {
+//                             min_depth_val = depth_val;
+//                             found_valid = true;
+//                         }
+//                     }
+//                 }
+//             }
+            
+//             // 如果区域内有有效深度值，使用最小值；否则设为0
+//             if (found_valid) {
+//                 dst_row[x] = min_depth_val;
+//             } else {
+//                 dst_row[x] = 0;
+//             }
+//         }
+//     }
+// }
+
 void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
-    dst.create(dst_height, dst_width, CV_16U);
+    DEBUG_ALL("poolDepthImage: " + std::to_string(src.cols) + "x" + std::to_string(src.rows) 
+              + " -> " + std::to_string(dst_width) + "x" + std::to_string(dst_height));
+              
+    if (src.empty()) {
+        std::cerr << "[ERROR] Source image is empty in poolDepthImage!" << std::endl;
+        return;
+    }
+    
+    try {
+        // 保持与源图像相同的数据类型 - CV_32FC1
+        dst.create(dst_height, dst_width, CV_32FC1);
+        DEBUG_VERBOSE("Destination image created successfully");
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Failed to create destination image: " << e.what() << std::endl;
+        return;
+    }
     
     double scale_x = static_cast<double>(src.cols) / dst_width;
     double scale_y = static_cast<double>(src.rows) / dst_height;
     
     for (int y = 0; y < dst_height; ++y) {
-        uint16_t* dst_row = dst.ptr<uint16_t>(y);
+        float* dst_row = dst.ptr<float>(y);
         
         for (int x = 0; x < dst_width; ++x) {
             // 计算源图像中对应的区域
@@ -3199,17 +3567,18 @@ void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, 
             src_y_end = std::min(src_y_end, src.rows);
             
             // 使用最小池化：寻找区域内的最小有效深度值
-            uint16_t min_depth_val = 0;
+            float min_depth_val = 0.0f;
             bool found_valid = false;
             
             for (int sy = src_y_start; sy < src_y_end; ++sy) {
-                const uint16_t* src_row = src.ptr<uint16_t>(sy);
+                const float* src_row = src.ptr<float>(sy);
                 for (int sx = src_x_start; sx < src_x_end; ++sx) {
-                    uint16_t depth_val = src_row[sx];
-                    double depth = static_cast<double>(depth_val) * inv_depth_scaling_factor_;
+                    float depth_val = src_row[sx];
                     
                     // 检查是否为有效深度值
-                    if (depth > depth_mindist_ && depth < depth_maxdist_) {
+                    if (depth_val > depth_mindist_ && depth_val < depth_maxdist_) {
+                        // std::cout << "Depth value" 
+                        //           << depth_val << std::endl;
                         if (!found_valid || depth_val < min_depth_val) {
                             min_depth_val = depth_val;
                             found_valid = true;
@@ -3218,11 +3587,11 @@ void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, 
                 }
             }
             
-            // 如果区域内有有效深度值，使用最小值；否则设为0
+            // 如果区域内有有效深度值，使用最小值；否则设为-1.0f（与原始深度图的无效值标记一致）
             if (found_valid) {
                 dst_row[x] = min_depth_val;
             } else {
-                dst_row[x] = 0;
+                dst_row[x] = -1.0f;  // 保持与原始深度图相同的无效值标记
             }
         }
     }
@@ -3240,77 +3609,147 @@ int PCSOGMMap::selectPyramidLevel(int projection_area) const {
 }
 
 void PCSOGMMap::processDepthImageOnce(const cv::Mat &depth_image) {
+    DEBUG_VERBOSE("PCSOGMMap::processDepthImageOnce started - depth_image size: " 
+               + std::to_string(depth_image.cols) + "x" + std::to_string(depth_image.rows) 
+               + ", type: " + std::to_string(depth_image.type()) 
+               + ", channels: " + std::to_string(depth_image.channels()));
     
     // 获取深度图尺寸
     int cols = depth_image.cols;
     int rows = depth_image.rows;
     
+    // 安全检查
+    if (cols <= 0 || rows <= 0) {
+        std::cerr << "[ERROR] Invalid depth image dimensions: " << cols << "x" << rows << std::endl;
+        return;
+    }
+    
+    if (depth_image.empty()) {
+        std::cerr << "[ERROR] Depth image is empty!" << std::endl;
+        return;
+    }
+    
     // === 步骤1: 创建积分图像的临时数据结构 ===
-    depth_integral_.create(rows + 1, cols + 1, CV_64F);
-    depth_squared_integral_.create(rows + 1, cols + 1, CV_64F);
-    depth_valid_count_.create(rows + 1, cols + 1, CV_32S);
+    DEBUG_VERBOSE("Creating integral images...");
+    try {
+        depth_integral_.create(rows + 1, cols + 1, CV_64F);
+        depth_squared_integral_.create(rows + 1, cols + 1, CV_64F);
+        depth_valid_count_.create(rows + 1, cols + 1, CV_32S);
+        DEBUG_VERBOSE("Integral images created successfully");
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Failed to create integral images: " << e.what() << std::endl;
+        return;
+    }
     
     // 初始化第一行和第一列为0
-    for(int x = 0; x <= cols; ++x) {
-        depth_integral_.at<double>(0, x) = 0.0;
-        depth_squared_integral_.at<double>(0, x) = 0.0;
-        depth_valid_count_.at<int>(0, x) = 0;
-    }
-    for(int y = 1; y <= rows; ++y) {
-        depth_integral_.at<double>(y, 0) = 0.0;
-        depth_squared_integral_.at<double>(y, 0) = 0.0;
-        depth_valid_count_.at<int>(y, 0) = 0;
+    DEBUG_ALL("Initializing integral image borders...");
+    try {
+        for(int x = 0; x <= cols; ++x) {
+            depth_integral_.at<double>(0, x) = 0.0;
+            depth_squared_integral_.at<double>(0, x) = 0.0;
+            depth_valid_count_.at<int>(0, x) = 0;
+        }
+        for(int y = 1; y <= rows; ++y) {
+            depth_integral_.at<double>(y, 0) = 0.0;
+            depth_squared_integral_.at<double>(y, 0) = 0.0;
+            depth_valid_count_.at<int>(y, 0) = 0;
+        }
+        DEBUG_ALL("Borders initialized successfully");
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Failed to initialize borders: " << e.what() << std::endl;
+        return;
     }
     
     // === 步骤2: 构建深度图金字塔 ===
-    buildDepthPyramid(depth_image);
+    DEBUG_VERBOSE("Building depth pyramid...");
+    try {
+        buildDepthPyramid(depth_image);
+        DEBUG_VERBOSE("Depth pyramid built successfully");
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Failed to build depth pyramid: " << e.what() << std::endl;
+        return;
+    }
     
     // === 步骤3: 统一遍历深度图 ===
+    DEBUG_VERBOSE("Processing depth image pixels...");
     std::vector<double> row_cumsum(cols + 1, 0.0);
     std::vector<double> row_cumsum_squared(cols + 1, 0.0);
     std::vector<int> row_cumcount(cols + 1, 0);
     
-    for (int v = 0; v < rows; ++v) {
-        // const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
-        const float * row_ptr = depth_image.ptr<float>(v);
-        
-        // 重置行累计值
-        std::fill(row_cumsum.begin(), row_cumsum.end(), 0.0);
-        std::fill(row_cumsum_squared.begin(), row_cumsum_squared.end(), 0.0);
-        std::fill(row_cumcount.begin(), row_cumcount.end(), 0);
-        
-        for (int u = 0; u < cols; ++u) {
-            // double depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
-            double depth = static_cast<double>(row_ptr[u]);
+    int processed_pixels = 0;
+    int valid_pixels = 0;
+    
+    try {
+        for (int v = 0; v < rows; ++v) {
+            // const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
+            const float * row_ptr = depth_image.ptr<float>(v);
             
-            // === 3.1: 更新积分图像 ===
-            double curr_sum = 0.0;
-            double curr_sum_squared = 0.0;
-            int curr_count = 0;
-            
-            if (depth > depth_mindist_ && depth < depth_maxdist_) {
-                curr_sum = depth;
-                curr_sum_squared = depth * depth;
-                curr_count = 1;
+            if (row_ptr == nullptr) {
+                std::cerr << "[ERROR] Null row pointer at row " << v << std::endl;
+                return;
             }
             
-            // 更新行累计值
-            row_cumsum[u + 1] = row_cumsum[u] + curr_sum;
-            row_cumsum_squared[u + 1] = row_cumsum_squared[u] + curr_sum_squared;
-            row_cumcount[u + 1] = row_cumcount[u] + curr_count;
+            // 重置行累计值
+            std::fill(row_cumsum.begin(), row_cumsum.end(), 0.0);
+            std::fill(row_cumsum_squared.begin(), row_cumsum_squared.end(), 0.0);
+            std::fill(row_cumcount.begin(), row_cumcount.end(), 0);
             
-            // 更新积分图像
-            depth_integral_.at<double>(v + 1, u + 1) = 
-                depth_integral_.at<double>(v, u + 1) + row_cumsum[u + 1];
-            depth_squared_integral_.at<double>(v + 1, u + 1) = 
-                depth_squared_integral_.at<double>(v, u + 1) + row_cumsum_squared[u + 1];
-            depth_valid_count_.at<int>(v + 1, u + 1) = 
-                depth_valid_count_.at<int>(v, u + 1) + row_cumcount[u + 1];
+            for (int u = 0; u < cols; ++u) {
+                // double depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
+                double depth = static_cast<double>(row_ptr[u]);
+                processed_pixels++;
+                
+                // 检查深度值是否异常
+                if (std::isnan(depth) || std::isinf(depth)) {
+                    std::cerr << "[WARNING] Invalid depth value at (" << u << "," << v << "): " << depth << std::endl;
+                    depth = 0.0;
+                }
+                
+                // === 3.1: 更新积分图像 ===
+                double curr_sum = 0.0;
+                double curr_sum_squared = 0.0;
+                int curr_count = 0;
+                
+                if (depth > depth_mindist_ && depth < depth_maxdist_) {
+                    curr_sum = depth;
+                    curr_sum_squared = depth * depth;
+                    curr_count = 1;
+                    valid_pixels++;
+                }
+                
+                // 更新行累计值
+                row_cumsum[u + 1] = row_cumsum[u] + curr_sum;
+                row_cumsum_squared[u + 1] = row_cumsum_squared[u] + curr_sum_squared;
+                row_cumcount[u + 1] = row_cumcount[u] + curr_count;
+                
+                // 更新积分图像
+                depth_integral_.at<double>(v + 1, u + 1) = 
+                    depth_integral_.at<double>(v, u + 1) + row_cumsum[u + 1];
+                depth_squared_integral_.at<double>(v + 1, u + 1) = 
+                    depth_squared_integral_.at<double>(v, u + 1) + row_cumsum_squared[u + 1];
+                depth_valid_count_.at<int>(v + 1, u + 1) = 
+                    depth_valid_count_.at<int>(v, u + 1) + row_cumcount[u + 1];
+                
+            }
             
+            // 每处理100行输出一次进度
+            if ((v + 1) % 100 == 0) {
+                DEBUG_ALL("Processed " + std::to_string(v + 1) + "/" + std::to_string(rows) + " rows");
+            }
         }
+        
+        DEBUG_VERBOSE("Pixel processing completed. Total: " + std::to_string(processed_pixels) 
+                   + ", Valid: " + std::to_string(valid_pixels) 
+                   + " (" + std::to_string(100.0 * valid_pixels / processed_pixels) + "%)");
+                  
+    } catch (const std::exception& e) {
+        std::cerr << "[ERROR] Exception during pixel processing: " << e.what() << std::endl;
+        return;
     }
     
     // 标记各种预处理完成
     integral_images_ready_ = true;
     pyramid_ready_ = true;
+    
+    DEBUG_VERBOSE("PCSOGMMap::processDepthImageOnce completed successfully!");
 }

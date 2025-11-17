@@ -775,7 +775,7 @@ void PCSOGMMap::raycastProcess(pcl::PointCloud<pcl::PointXYZ> *ptws_hit_ptr, pcl
     
     // 检查输入数据是否为空
     if (ptws_hit_ptr->size() == 0 && ptws_miss_ptr->size() == 0) {
-        DEBUG_WARNING("Both hit and miss point clouds are empty, exiting raycastProcess");
+        // DEBUG_WARNING("Both hit and miss point clouds are empty, exiting raycastProcess");
         return;
     }
     
@@ -2670,6 +2670,33 @@ DepthPatchStats PCSOGMMap::getDepthPatchStatsFromPyramid(int level,
     double scale_factor = depth_pyramid_.scale_factors[level];
     int level_width = depth_pyramid_.level_sizes[level].first;
     int level_height = depth_pyramid_.level_sizes[level].second;
+
+    // 安全裁剪：确保用于积分图的原图坐标在有效范围内
+    // 注意：积分图大小为 (rows+1) x (cols+1)，但这里传入的是原图索引，需要限制在 [0, cols-1] / [0, rows-1]
+    int orig_width = depth_width_;
+    int orig_height = depth_height_;
+    
+    // 如果原图宽高未初始化，回退到当前层级尺寸的上采样估计，避免非法访问
+    if (orig_width <= 0 || orig_height <= 0) {
+        orig_width = level_width;
+        orig_height = level_height;
+    }
+    
+    // 规范化区间：确保 min <= max
+    if (min_u > max_u) std::swap(min_u, max_u);
+    if (min_v > max_v) std::swap(min_v, max_v);
+    
+    // 裁剪到合法范围
+    min_u = std::max(0, std::min(min_u, orig_width - 1));
+    max_u = std::max(0, std::min(max_u, orig_width - 1));
+    min_v = std::max(0, std::min(min_v, orig_height - 1));
+    max_v = std::max(0, std::min(max_v, orig_height - 1));
+    
+    // 如果裁剪后区间为空，直接返回无效数据
+    if (min_u > max_u || min_v > max_v) {
+        stats.has_valid_data = false;
+        return stats;
+    }
     
     // 将原图坐标转换到当前层级坐标
     int scaled_min_u = static_cast<int>(min_u * scale_factor);
@@ -2685,21 +2712,27 @@ DepthPatchStats PCSOGMMap::getDepthPatchStatsFromPyramid(int level,
     
     // **使用原始积分图计算均值和标准差（所有层级都使用这个方法）**
     if (integral_images_ready_) {
-        // 使用原图坐标在积分图中计算统计值
-        double sum = depth_integral_.at<double>(max_v+1, max_u+1) 
-                   - depth_integral_.at<double>(max_v+1, min_u)
-                   - depth_integral_.at<double>(min_v, max_u+1)
-                   + depth_integral_.at<double>(min_v, min_u);
+        // 将原图索引转换为积分图安全索引（+1，并裁剪到边界）
+        int ii_min_u = std::max(0, std::min(min_u, depth_integral_.cols - 1));
+        int ii_max_u = std::max(0, std::min(max_u + 1, depth_integral_.cols - 1));
+        int ii_min_v = std::max(0, std::min(min_v, depth_integral_.rows - 1));
+        int ii_max_v = std::max(0, std::min(max_v + 1, depth_integral_.rows - 1));
+
+        // 使用积分图计算统计值（注意积分图第一行/列是0前缀）
+        double sum = depth_integral_.at<double>(ii_max_v, ii_max_u) 
+                   - depth_integral_.at<double>(ii_max_v, ii_min_u)
+                   - depth_integral_.at<double>(ii_min_v, ii_max_u)
+                   + depth_integral_.at<double>(ii_min_v, ii_min_u);
                    
-        double squared_sum = depth_squared_integral_.at<double>(max_v+1, max_u+1)
-                           - depth_squared_integral_.at<double>(max_v+1, min_u)
-                           - depth_squared_integral_.at<double>(min_v, max_u+1)
-                           + depth_squared_integral_.at<double>(min_v, min_u);
+        double squared_sum = depth_squared_integral_.at<double>(ii_max_v, ii_max_u)
+                           - depth_squared_integral_.at<double>(ii_max_v, ii_min_u)
+                           - depth_squared_integral_.at<double>(ii_min_v, ii_max_u)
+                           + depth_squared_integral_.at<double>(ii_min_v, ii_min_u);
                            
-        int valid_count_integral = depth_valid_count_.at<int>(max_v+1, max_u+1)
-                                 - depth_valid_count_.at<int>(max_v+1, min_u)
-                                 - depth_valid_count_.at<int>(min_v, max_u+1)
-                                 + depth_valid_count_.at<int>(min_v, min_u);
+        int valid_count_integral = depth_valid_count_.at<int>(ii_max_v, ii_max_u)
+                                 - depth_valid_count_.at<int>(ii_max_v, ii_min_u)
+                                 - depth_valid_count_.at<int>(ii_min_v, ii_max_u)
+                                 + depth_valid_count_.at<int>(ii_min_v, ii_min_u);
         
         if (valid_count_integral > 0) {
             stats.has_valid_data = true;
@@ -2994,7 +3027,8 @@ Eigen::Vector3i PCSOGMMap::localLinearToSubVoxelIdx(int linear_idx, const Eigen:
     // 计算全局子体素索引
     Eigen::Vector3i subvoxel_idx;
     for (int i = 0; i < 3; i++) {
-        subvoxel_idx[i] = (voxel_idx[i] << voxel_depth_) + local_idx[i];
+        // 注意：对带符号的负数进行左移是未定义行为，使用乘法替代以保证语义正确
+        subvoxel_idx[i] = voxel_idx[i] * (1 << voxel_depth_) + local_idx[i];
     }
     
     return subvoxel_idx;
@@ -3014,7 +3048,8 @@ Eigen::Vector3i PCSOGMMap::localLinearToVoxelIdx(int linear_idx, const Eigen::Ve
     // 计算全局体素索引
     Eigen::Vector3i voxel_idx;
     for (int i = 0; i < 3; i++) {
-        voxel_idx[i] = (block_idx[i] << (block_depth_ - voxel_depth_)) + local_idx[i];
+        // 同理：避免对可能为负数的 block_idx 左移，改为乘法
+        voxel_idx[i] = block_idx[i] * (1 << (block_depth_ - voxel_depth_)) + local_idx[i];
     }
     
     return voxel_idx;

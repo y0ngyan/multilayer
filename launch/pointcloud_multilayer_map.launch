@@ -7,14 +7,17 @@
         <remap from="/pointcloud" to="/livox/pointcloud2"/> -->
 
         <!-- newcollege -->
-        <remap from="/odom" to="/odom"/>
-        <remap from="/pointcloud" to="/os_cloud_node/points"/>
+        <!-- <remap from="/odom" to="/odom"/>
+        <remap from="/pointcloud" to="/os_cloud_node/points"/> -->
 
-        <!-- <remap from="/odom" to="/odom_pose"/>
-        <remap from="/pointcloud" to="/velodyne_points"/> -->
+        <remap from="/odom" to="/odom_pose"/>
+        <remap from="/pointcloud" to="/velodyne_points"/>
         
         <!-- <remap from="/odom" to="/mavros/local_position/odom"/>
         <remap from="/pointcloud" to="/livox/lidar"/> -->
+
+        <!-- <remap from="/odom" to="/aft_mapped_to_init"/>
+        <remap from="/pointcloud" to="/livox/pointcloud2"/> -->
 
         <param name="frame_id" value="map" type="string"/>
         <param name="child_frame_id" value="base_link" type="string"/>
