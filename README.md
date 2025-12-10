@@ -70,4 +70,9 @@ DepthCamera:
     data: [0.0, 0.0, 0.0]
 
 
+## 参数开关
+
+- `OccMap.enable_depth_preprocessing`: 设为 `1` 时，会在地图更新前预先构建深度图积分图与金字塔；设为 `0` 时跳过预处理，直接在投影阶段进行采样统计。
+
+
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/y0ngyan/multilayer)

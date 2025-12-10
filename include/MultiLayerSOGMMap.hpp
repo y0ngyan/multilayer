@@ -287,6 +287,7 @@ private:
     cv::Mat depth_squared_integral_; // 深度值平方的积分图像
     cv::Mat depth_valid_count_;    // 有效像素计数的积分图像
     bool integral_images_ready_ = false; // 标记积分图像是否已准备好
+    bool enable_depth_preprocessing_ = true; // 是否启用预处理
     
     // 遮挡和自由判断的阈值
     double occlusion_ratio_threshold_ = 0.95;  // 遮挡判断阈值（95%）

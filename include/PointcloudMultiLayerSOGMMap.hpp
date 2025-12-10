@@ -12,6 +12,7 @@
 #include <memory>
 #include <queue>
 #include <chrono>
+#include <cstdint>
 #include <Eigen/Eigen>
 #include <opencv2/core/core.hpp>
 #include <opencv2/core/eigen.hpp>
@@ -294,6 +295,7 @@ private:
     cv::Mat depth_squared_integral_; // 深度值平方的积分图像
     cv::Mat depth_valid_count_;    // 有效像素计数的积分图像
     bool integral_images_ready_ = false; // 标记积分图像是否已准备好
+    bool enable_depth_preprocessing_ = true; // 是否启用预处理
     
 public:
     enum DebugLevel {
@@ -396,11 +398,28 @@ private:
                                                double valid_ratio,
                                                double depth_threshold);
     double getAdaptiveValidRatio(double distance, double normalized_std_dev) const;
+    void recordSubvoxelStdDev(double std_dev, double distance, int pyramid_level, int valid_pixels);
     
     // 辅助函数
     bool createDirectoryIfNotExists(const std::string& path);
     
     void setupDepthMapSize();
+
+    struct SubvoxelStdDevStats {
+        uint64_t sample_count = 0;
+        double sum = 0.0;
+        double sum_sq = 0.0;
+        double min = std::numeric_limits<double>::max();
+        double max = 0.0;
+        double last_value = 0.0;
+        double last_distance = 0.0;
+        int last_pyramid_level = -1;
+        int last_valid_pixels = 0;
+    };
+
+    SubvoxelStdDevStats subvoxel_stddev_stats_;
+    uint32_t subvoxel_monitor_log_interval_ = 200;
+    bool enable_subvoxel_std_monitor_ = true;
 public:
     PCSOGMMap();
     ~PCSOGMMap();

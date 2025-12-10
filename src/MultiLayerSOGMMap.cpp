@@ -73,6 +73,12 @@ void SOGMMap::init(std::string filename)
     // 读取基于比例的性能优化参数
     occlusion_ratio_threshold_ = (double)(OccMap_node["occlusion_ratio_threshold"]);
     free_ratio_threshold_ = (double)(OccMap_node["free_ratio_threshold"]);
+
+    enable_depth_preprocessing_ = true;
+    cv::FileNode preprocess_node = OccMap_node["enable_depth_preprocessing"];
+    if (!preprocess_node.empty()) {
+        enable_depth_preprocessing_ = ((int)preprocess_node) != 0;
+    }
     
     // 读取金字塔阈值参数
     pyramid_area_threshold_[0] = (int)(OccMap_node["pyramid_area_threshold_level0"]);
@@ -101,18 +107,6 @@ void SOGMMap::init(std::string filename)
             pyramid_area_threshold_[i] = pyramid_area_threshold_[i-1] * 2;
         }
     }
-
-    std::cout << "[SOGMMap] 金字塔参数：" << std::endl;
-    std::cout << "  - occlusion_ratio_threshold: " << occlusion_ratio_threshold_ << std::endl;
-    std::cout << "  - free_ratio_threshold: " << free_ratio_threshold_ << std::endl;
-    std::cout << "  - pyramid_area_threshold: ["
-              << pyramid_area_threshold_[0] << ", "
-              << pyramid_area_threshold_[1] << ", "
-              << pyramid_area_threshold_[2] << ", "
-              << pyramid_area_threshold_[3] << "]" << std::endl;
-    std::cout << "  - min_width_pixels: " << min_width_pixels_ << std::endl;
-    std::cout << "  - min_height_pixels: " << min_height_pixels_ << std::endl;
-    
     
     // 计算各级分辨率和单位数量
     subvoxel_num_in_voxel_ = (1 << voxel_depth_);  // 2^voxel_depth
@@ -234,6 +228,18 @@ void SOGMMap::init(std::string filename)
     std::cout << "[SOGMMap] 子体素分辨率: " << sub_voxel_res_ << " m, 体素分辨率: " << voxel_res_ 
               << " m, 块分辨率: " << block_res_ << " m" << std::endl;
     std::cout << "[SOGMMap] 块数量: " << block_num_.transpose() << " 总块数: " << total_blocks << std::endl;
+    std::cout << "[SOGMMap] 金字塔参数：" << std::endl;
+    std::cout << "  - occlusion_ratio_threshold: " << occlusion_ratio_threshold_ << std::endl;
+    std::cout << "  - free_ratio_threshold: " << free_ratio_threshold_ << std::endl;
+    std::cout << "  - pyramid_area_threshold: ["
+              << pyramid_area_threshold_[0] << ", "
+              << pyramid_area_threshold_[1] << ", "
+              << pyramid_area_threshold_[2] << ", "
+              << pyramid_area_threshold_[3] << "]" << std::endl;
+    std::cout << "  - min_width_pixels: " << min_width_pixels_ << std::endl;
+    std::cout << "  - min_height_pixels: " << min_height_pixels_ << std::endl;
+    std::cout << "  - depth preprocessing: "
+              << (enable_depth_preprocessing_ ? "enabled" : "disabled") << std::endl;
     
     fs.release();
 }
@@ -3128,25 +3134,33 @@ void SOGMMap::processDepthImageOnce(const cv::Mat &depth_image,
     ptws_hit_ptr->reserve(estimated_points);
     ptws_miss_ptr->reserve(estimated_points / 10); // 估计miss点较少
     
-    // === 步骤1: 创建积分图像的临时数据结构 ===
-    depth_integral_.create(rows + 1, cols + 1, CV_64F);
-    depth_squared_integral_.create(rows + 1, cols + 1, CV_64F);
-    depth_valid_count_.create(rows + 1, cols + 1, CV_32S);
-    
-    // 初始化第一行和第一列为0
-    for(int x = 0; x <= cols; ++x) {
-        depth_integral_.at<double>(0, x) = 0.0;
-        depth_squared_integral_.at<double>(0, x) = 0.0;
-        depth_valid_count_.at<int>(0, x) = 0;
+    const bool do_preprocessing = enable_depth_preprocessing_;
+    if (do_preprocessing) {
+        // === 步骤1: 创建积分图像的临时数据结构 ===
+        depth_integral_.create(rows + 1, cols + 1, CV_64F);
+        depth_squared_integral_.create(rows + 1, cols + 1, CV_64F);
+        depth_valid_count_.create(rows + 1, cols + 1, CV_32S);
+
+        // 初始化第一行和第一列为0
+        for(int x = 0; x <= cols; ++x) {
+            depth_integral_.at<double>(0, x) = 0.0;
+            depth_squared_integral_.at<double>(0, x) = 0.0;
+            depth_valid_count_.at<int>(0, x) = 0;
+        }
+        for(int y = 1; y <= rows; ++y) {
+            depth_integral_.at<double>(y, 0) = 0.0;
+            depth_squared_integral_.at<double>(y, 0) = 0.0;
+            depth_valid_count_.at<int>(y, 0) = 0;
+        }
+
+        // === 步骤2: 构建深度图金字塔 ===
+        buildDepthPyramid(depth_image);
+    } else {
+        depth_integral_.release();
+        depth_squared_integral_.release();
+        depth_valid_count_.release();
+        depth_pyramid_.clear();
     }
-    for(int y = 1; y <= rows; ++y) {
-        depth_integral_.at<double>(y, 0) = 0.0;
-        depth_squared_integral_.at<double>(y, 0) = 0.0;
-        depth_valid_count_.at<int>(y, 0) = 0;
-    }
-    
-    // === 步骤2: 构建深度图金字塔 ===
-    buildDepthPyramid(depth_image);
     
     // 初始化边界
     Eigen::Vector3d camera_pos = T_C_2_W;
@@ -3154,44 +3168,53 @@ void SOGMMap::processDepthImageOnce(const cv::Mat &depth_image,
     local_map_boundary_max = camera_pos;
     
     // === 步骤3: 统一遍历深度图 ===
-    std::vector<double> row_cumsum(cols + 1, 0.0);
-    std::vector<double> row_cumsum_squared(cols + 1, 0.0);
-    std::vector<int> row_cumcount(cols + 1, 0);
+    std::vector<double> row_cumsum;
+    std::vector<double> row_cumsum_squared;
+    std::vector<int> row_cumcount;
+    if (do_preprocessing) {
+        row_cumsum.assign(cols + 1, 0.0);
+        row_cumsum_squared.assign(cols + 1, 0.0);
+        row_cumcount.assign(cols + 1, 0);
+    }
     
     for (int v = 0; v < rows; ++v) {
         const uint16_t* row_ptr = depth_image.ptr<uint16_t>(v);
         
-        // 重置行累计值
-        std::fill(row_cumsum.begin(), row_cumsum.end(), 0.0);
-        std::fill(row_cumsum_squared.begin(), row_cumsum_squared.end(), 0.0);
-        std::fill(row_cumcount.begin(), row_cumcount.end(), 0);
+        if (do_preprocessing) {
+            // 重置行累计值
+            std::fill(row_cumsum.begin(), row_cumsum.end(), 0.0);
+            std::fill(row_cumsum_squared.begin(), row_cumsum_squared.end(), 0.0);
+            std::fill(row_cumcount.begin(), row_cumcount.end(), 0);
+        }
         
         for (int u = 0; u < cols; ++u) {
             double depth = static_cast<double>(row_ptr[u]) * inv_depth_scaling_factor_;
             
-            // === 3.1: 更新积分图像 ===
-            double curr_sum = 0.0;
-            double curr_sum_squared = 0.0;
-            int curr_count = 0;
-            
-            if (depth > depth_mindist_ && depth < depth_maxdist_) {
-                curr_sum = depth;
-                curr_sum_squared = depth * depth;
-                curr_count = 1;
+            if (do_preprocessing) {
+                // === 3.1: 更新积分图像 ===
+                double curr_sum = 0.0;
+                double curr_sum_squared = 0.0;
+                int curr_count = 0;
+
+                if (depth > depth_mindist_ && depth < depth_maxdist_) {
+                    curr_sum = depth;
+                    curr_sum_squared = depth * depth;
+                    curr_count = 1;
+                }
+
+                // 更新行累计值
+                row_cumsum[u + 1] = row_cumsum[u] + curr_sum;
+                row_cumsum_squared[u + 1] = row_cumsum_squared[u] + curr_sum_squared;
+                row_cumcount[u + 1] = row_cumcount[u] + curr_count;
+
+                // 更新积分图像
+                depth_integral_.at<double>(v + 1, u + 1) = 
+                    depth_integral_.at<double>(v, u + 1) + row_cumsum[u + 1];
+                depth_squared_integral_.at<double>(v + 1, u + 1) = 
+                    depth_squared_integral_.at<double>(v, u + 1) + row_cumsum_squared[u + 1];
+                depth_valid_count_.at<int>(v + 1, u + 1) = 
+                    depth_valid_count_.at<int>(v, u + 1) + row_cumcount[u + 1];
             }
-            
-            // 更新行累计值
-            row_cumsum[u + 1] = row_cumsum[u] + curr_sum;
-            row_cumsum_squared[u + 1] = row_cumsum_squared[u] + curr_sum_squared;
-            row_cumcount[u + 1] = row_cumcount[u] + curr_count;
-            
-            // 更新积分图像
-            depth_integral_.at<double>(v + 1, u + 1) = 
-                depth_integral_.at<double>(v, u + 1) + row_cumsum[u + 1];
-            depth_squared_integral_.at<double>(v + 1, u + 1) = 
-                depth_squared_integral_.at<double>(v, u + 1) + row_cumsum_squared[u + 1];
-            depth_valid_count_.at<int>(v + 1, u + 1) = 
-                depth_valid_count_.at<int>(v, u + 1) + row_cumcount[u + 1];
             
             // === 3.2: 采样生成点云（仅在采样点处执行）===
             if (v >= depth_filter_margin && v < rows - depth_filter_margin && 
@@ -3236,8 +3259,8 @@ void SOGMMap::processDepthImageOnce(const cv::Mat &depth_image,
     // }
     
     // 标记各种预处理完成
-    integral_images_ready_ = true;
-    pyramid_ready_ = true;
+    integral_images_ready_ = do_preprocessing;
+    pyramid_ready_ = do_preprocessing;
 }
 
 void SOGMMap::processDepthImageOnceWithoutInt(const cv::Mat &depth_image, 

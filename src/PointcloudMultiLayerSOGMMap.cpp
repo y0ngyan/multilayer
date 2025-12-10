@@ -1,5 +1,7 @@
 #include "PointcloudMultiLayerSOGMMap.hpp"
 #include <set>
+#include <sstream>
+#include <ros/ros.h>
 
 // 调试级别静态变量初始化
 PCSOGMMap::DebugLevel PCSOGMMap::debug_level_ = PCSOGMMap::DEBUG_NONE;
@@ -116,7 +118,22 @@ void PCSOGMMap::init(std::string filename)
 
     min_sample_pixels_ = (int)(OccMap_node["min_sample_pixels"]);
     max_std_dev_ = (double)(OccMap_node["max_std_dev"]);
-    
+
+    enable_subvoxel_std_monitor_ = true;
+    cv::FileNode monitor_node = OccMap_node["enable_subvoxel_std_monitor"];
+    if (monitor_node.empty()) {
+        monitor_node = OccMap_node["enable_subvoxel_stddev_monitor"];
+    }
+    if (!monitor_node.empty()) {
+        enable_subvoxel_std_monitor_ = ((int)monitor_node) != 0;
+    }
+
+    enable_depth_preprocessing_ = true;
+    cv::FileNode preprocess_node = OccMap_node["enable_depth_preprocessing"];
+    if (!preprocess_node.empty()) {
+        enable_depth_preprocessing_ = ((int)preprocess_node) != 0;
+    }
+
     // 读取金字塔阈值参数
     pyramid_area_threshold_[0] = (int)(OccMap_node["pyramid_area_threshold_level0"]);
     pyramid_area_threshold_[1] = (int)(OccMap_node["pyramid_area_threshold_level1"]);
@@ -249,11 +266,11 @@ void PCSOGMMap::init(std::string filename)
     clamp_max_log_ = logit(prob_max);
     min_occupancy_log_ = logit(prob_occupancy);
 
-    DEBUG_VERBOSE("prob_hit: " + std::to_string(prob_hit) + ", logit: " + std::to_string(prob_hit_log_));
-    DEBUG_VERBOSE("prob_miss: " + std::to_string(prob_miss) + ", logit: " + std::to_string(prob_miss_log_));
-    DEBUG_VERBOSE("prob_min: " + std::to_string(prob_min) + ", logit: " + std::to_string(clamp_min_log_));
-    DEBUG_VERBOSE("prob_max: " + std::to_string(prob_max) + ", logit: " + std::to_string(clamp_max_log_));
-    DEBUG_VERBOSE("prob_occupancy: " + std::to_string(prob_occupancy) + ", logit: " + std::to_string(min_occupancy_log_));
+    DEBUG_INFO("prob_hit: " + std::to_string(prob_hit) + ", logit: " + std::to_string(prob_hit_log_));
+    DEBUG_INFO("prob_miss: " + std::to_string(prob_miss) + ", logit: " + std::to_string(prob_miss_log_));
+    DEBUG_INFO("prob_min: " + std::to_string(prob_min) + ", logit: " + std::to_string(clamp_min_log_));
+    DEBUG_INFO("prob_max: " + std::to_string(prob_max) + ", logit: " + std::to_string(clamp_max_log_));
+    DEBUG_INFO("prob_occupancy: " + std::to_string(prob_occupancy) + ", logit: " + std::to_string(min_occupancy_log_));
 
     // 初始化数据结构
     slideClearIndex_.clear();
@@ -263,14 +280,16 @@ void PCSOGMMap::init(std::string filename)
     DEBUG_INFO("子体素分辨率: " + std::to_string(sub_voxel_res_) + " m, 体素分辨率: " + std::to_string(voxel_res_) 
               + " m, 块分辨率: " + std::to_string(block_res_) + " m");
     DEBUG_INFO("块数量: [" + std::to_string(block_num_[0]) + ", " + std::to_string(block_num_[1]) + ", " + std::to_string(block_num_[2]) + "] 总块数: " + std::to_string(total_blocks));
-    DEBUG_VERBOSE("金字塔: " + std::to_string(pyramid_area_threshold_[0]) + ", " 
+    DEBUG_INFO("金字塔: " + std::to_string(pyramid_area_threshold_[0]) + ", " 
               + std::to_string(pyramid_area_threshold_[1]) + ", " + std::to_string(pyramid_area_threshold_[2]) + ", " 
               + std::to_string(pyramid_area_threshold_[3]));
-    DEBUG_VERBOSE("金字塔最小宽度像素数: " + std::to_string(min_width_pixels_) + ", 最小高度像素数: " + std::to_string(min_height_pixels_));
-    DEBUG_VERBOSE("比例参数: occlusion_ratio_threshold: " + std::to_string(occlusion_ratio_threshold_)
+    DEBUG_INFO("金字塔最小宽度像素数: " + std::to_string(min_width_pixels_) + ", 最小高度像素数: " + std::to_string(min_height_pixels_));
+    DEBUG_INFO("比例参数: occlusion_ratio_threshold: " + std::to_string(occlusion_ratio_threshold_)
               + ", free_ratio_threshold: " + std::to_string(free_ratio_threshold_));
-    DEBUG_VERBOSE("最小采样像素数: " + std::to_string(min_sample_pixels_));
-    DEBUG_VERBOSE("最大标准差阈值: " + std::to_string(max_std_dev_));
+    DEBUG_INFO("最小采样像素数: " + std::to_string(min_sample_pixels_));
+    DEBUG_INFO("最大标准差阈值: " + std::to_string(max_std_dev_));
+    DEBUG_INFO("子体素标准差监控: " + std::string(enable_subvoxel_std_monitor_ ? "on" : "off"));
+    DEBUG_INFO("深度图预处理: " + std::string(enable_depth_preprocessing_ ? "on" : "off"));
     fs.release();
 }
 
@@ -1266,6 +1285,47 @@ double PCSOGMMap::getAdaptiveValidRatio(double distance, double normalized_std_d
     return std::max(final_ratio, MIN_VALID_RATIO_RATIO_);
 }
 
+void PCSOGMMap::recordSubvoxelStdDev(double std_dev, double distance, int pyramid_level, int valid_pixels) {
+    if (!enable_subvoxel_std_monitor_) {
+        return;
+    }
+
+    auto &stats = subvoxel_stddev_stats_;
+    stats.sample_count++;
+    stats.sum += std_dev;
+    stats.sum_sq += std_dev * std_dev;
+    stats.min = std::min(stats.min, std_dev);
+    stats.max = std::max(stats.max, std_dev);
+    stats.last_value = std_dev;
+    stats.last_distance = distance;
+    stats.last_pyramid_level = pyramid_level;
+    stats.last_valid_pixels = valid_pixels;
+
+    if (subvoxel_monitor_log_interval_ == 0 ||
+        (stats.sample_count % subvoxel_monitor_log_interval_) != 0) {
+        return;
+    }
+
+    double mean = stats.sum / static_cast<double>(stats.sample_count);
+    double variance = std::max(0.0, stats.sum_sq / static_cast<double>(stats.sample_count) - mean * mean);
+    double running_std = std::sqrt(variance);
+
+    std::ostringstream oss;
+    oss << "[SubvoxelStdDev] samples=" << stats.sample_count
+        << ", mean=" << mean
+        << ", running_std=" << running_std
+        << ", min=" << stats.min
+        << ", max=" << stats.max
+        << ", last_value=" << stats.last_value
+        << " (distance=" << stats.last_distance << "m, level=" << stats.last_pyramid_level
+        << ", valid_pixels=" << stats.last_valid_pixels << ")";
+
+    ROS_INFO_STREAM(oss.str());
+}
+
+// static double std_dev_max = 0.0;
+// static double std_dev_min = 1000.0;
+
 VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image, 
                                                const Eigen::Matrix3d &R_W_2_C,
                                                const Eigen::Vector3d &T_W_2_C, 
@@ -1296,7 +1356,7 @@ VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
     
     bool wrap_around = (min_azimuth > max_azimuth);
 
-    DepthPatchStats tatal_stats = {};
+    DepthPatchStats total_stats = {};
 
     if (wrap_around) {
         // 第一次查询：从min_azimuth到+180
@@ -1345,30 +1405,30 @@ VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
 
         // 合并两个查询的统计信息
         if (stats1.has_valid_data && stats2.has_valid_data) {
-            tatal_stats.valid_pixels = stats1.valid_pixels + stats2.valid_pixels;
-            tatal_stats.total_pixels = stats1.total_pixels + stats2.total_pixels;
-            tatal_stats.mean_depth = (stats1.mean_depth * stats1.total_pixels + 
+            total_stats.valid_pixels = stats1.valid_pixels + stats2.valid_pixels;
+            total_stats.total_pixels = stats1.total_pixels + stats2.total_pixels;
+            total_stats.mean_depth = (stats1.mean_depth * stats1.total_pixels + 
                                       stats2.mean_depth * stats2.total_pixels) / 
                                       (stats1.total_pixels + stats2.total_pixels);
-            tatal_stats.std_dev = sqrt((stats1.std_dev * stats1.std_dev * stats1.total_pixels + 
+            total_stats.std_dev = sqrt((stats1.std_dev * stats1.std_dev * stats1.total_pixels + 
                                         stats2.std_dev * stats2.std_dev * stats2.total_pixels) / 
                                         (stats1.total_pixels + stats2.total_pixels));
-            tatal_stats.pixels_in_voxel_ratio = (double)(stats1.valid_pixels + stats2.valid_pixels) / 
+            total_stats.pixels_in_voxel_ratio = (double)(stats1.valid_pixels + stats2.valid_pixels) / 
                                                 (double)(stats1.total_pixels + stats2.total_pixels);
             int pixels_before = stats1.pixels_before_ratio * stats1.total_pixels + 
                                 stats2.pixels_before_ratio * stats2.total_pixels;
             int pixels_after = stats1.pixels_after_ratio * stats1.total_pixels + 
                                stats2.pixels_after_ratio * stats2.total_pixels;
-            tatal_stats.pixels_before_ratio = (double)pixels_before / 
+            total_stats.pixels_before_ratio = (double)pixels_before / 
                                               (double)(stats1.total_pixels + stats2.total_pixels);
-            tatal_stats.pixels_after_ratio = (double)pixels_after / 
+            total_stats.pixels_after_ratio = (double)pixels_after / 
                                              (double)(stats1.total_pixels + stats2.total_pixels);
-            tatal_stats.pyramid_level = std::max(stats1.pyramid_level, stats2.pyramid_level);
-            tatal_stats.has_valid_data = true;
+            total_stats.pyramid_level = std::max(stats1.pyramid_level, stats2.pyramid_level);
+            total_stats.has_valid_data = true;
         } else if (stats1.has_valid_data) {
-            tatal_stats = stats1;
+            total_stats = stats1;
         } else if (stats2.has_valid_data) {
-            tatal_stats = stats2;
+            total_stats = stats2;
         } else {
             return VoxelProjectionStatus::NO_DATA;
         }
@@ -1392,84 +1452,95 @@ VoxelProjectionStatus PCSOGMMap::projectVoxelOnce(const cv::Mat &depth_image,
         min_v = std::max(0, std::min(min_v, depth_height_ - 1));
         max_v = std::max(0, std::min(max_v, depth_height_ - 1));
 
-        tatal_stats = getDepthPatchStats(depth_image, min_u, max_u, min_v, max_v, 
+        total_stats = getDepthPatchStats(depth_image, min_u, max_u, min_v, max_v, 
                                          voxel_dist_min, voxel_dist_max);
     }
 
+    // if (total_stats.std_dev > std_dev_max) {
+    //     std_dev_max = total_stats.std_dev;
+    // }
+    // if (total_stats.std_dev < std_dev_min) {
+    //     std_dev_min = total_stats.std_dev;
+    // }
+
     // if (layer_type == LayerType::SUBVOXEL && 
-    //     tatal_stats.valid_pixels < 5) {
+    //     total_stats.valid_pixels < 5) {
     //     // ROS_INFO_STREAM("voxel center" << voxel_center.transpose() 
     //     //              << " voxel dist min: " << voxel_dist_min 
     //     //              << " voxel dist max: " << voxel_dist_max
-    //     //              << "mean_depth" << tatal_stats.mean_depth
-    //     //              << "valid pixels: " << tatal_stats.valid_pixels
-    //     //              << "total pixels: " << tatal_stats.total_pixels);
+    //     //              << "mean_depth" << total_stats.mean_depth
+    //     //              << "valid pixels: " << total_stats.valid_pixels
+    //     //              << "total pixels: " << total_stats.total_pixels);
     //     ROS_INFO_STREAM("camera center" << center_camera.transpose() 
-    //                  << "before ratio: " << tatal_stats.pixels_before_ratio
-    //                  << "after ratio: " << tatal_stats.pixels_after_ratio
-    //                  << "in voxel ratio: " << tatal_stats.pixels_in_voxel_ratio
-    //                  << "total pixels: " << tatal_stats.total_pixels);
+    //                  << "before ratio: " << total_stats.pixels_before_ratio
+    //                  << "after ratio: " << total_stats.pixels_after_ratio
+    //                  << "in voxel ratio: " << total_stats.pixels_in_voxel_ratio
+    //                  << "total pixels: " << total_stats.total_pixels);
     // }
 
-    // if (tatal_stats.pyramid_level == 0 && tatal_stats.std_dev > 0.1 && tatal_stats.total_pixels > min_sample_pixels_) {
-    //     ROS_INFO_STREAM("std_dev" << tatal_stats.std_dev
-    //                  << " mean_depth" << tatal_stats.mean_depth
-    //                  << " valid pixels: " << tatal_stats.valid_pixels
-    //                  << " total pixels: " << tatal_stats.total_pixels
-    //                  << " before ratio: " << tatal_stats.pixels_before_ratio
-    //                  << " after ratio: " << tatal_stats.pixels_after_ratio
-    //                  << " in voxel ratio: " << tatal_stats.pixels_in_voxel_ratio);
+    // if (total_stats.pyramid_level == 0 && total_stats.std_dev > 0.1 && total_stats.total_pixels > min_sample_pixels_) {
+    //     ROS_INFO_STREAM("std_dev" << total_stats.std_dev
+    //                  << " mean_depth" << total_stats.mean_depth
+    //                  << " valid pixels: " << total_stats.valid_pixels
+    //                  << " total pixels: " << total_stats.total_pixels
+    //                  << " before ratio: " << total_stats.pixels_before_ratio
+    //                  << " after ratio: " << total_stats.pixels_after_ratio
+    //                  << " in voxel ratio: " << total_stats.pixels_in_voxel_ratio);
     // }
 
-    if (tatal_stats.valid_pixels == tatal_stats.total_pixels && 
-        tatal_stats.valid_pixels > 0) {
+    if (layer_type == LayerType::SUBVOXEL && total_stats.has_valid_data && voxel_center.z() > -1.0 && voxel_center.z() < 1.0) {
+        recordSubvoxelStdDev(total_stats.std_dev, distance, total_stats.pyramid_level, total_stats.valid_pixels);
+    }
+
+    if (total_stats.valid_pixels == total_stats.total_pixels && 
+        total_stats.valid_pixels > 0) {
         return VoxelProjectionStatus::MATCHED;
     }
 
-    if (!tatal_stats.has_valid_data || 
-         tatal_stats.std_dev > max_std_dev_ ||
-        (tatal_stats.pyramid_level == 0 && tatal_stats.total_pixels <= min_sample_pixels_)) {
+    if (!total_stats.has_valid_data || 
+         total_stats.std_dev > max_std_dev_ ||
+        (total_stats.pyramid_level == 0 && total_stats.total_pixels <= min_sample_pixels_)) {
         return VoxelProjectionStatus::NO_DATA;
     }
 
-    // if (!tatal_stats.has_valid_data || 
-    //     tatal_stats.total_pixels == 0) {
+    // if (!total_stats.has_valid_data || 
+    //     total_stats.total_pixels == 0) {
     //     return VoxelProjectionStatus::NO_DATA;
     // }
 
-    if (tatal_stats.valid_pixels == 0) {
-        if (tatal_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
+    if (total_stats.valid_pixels == 0) {
+        if (total_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
             return VoxelProjectionStatus::OCCLUDED;
         }
-        else if (tatal_stats.pixels_after_ratio >= free_ratio_threshold_) {
+        else if (total_stats.pixels_after_ratio >= free_ratio_threshold_) {
             return VoxelProjectionStatus::FREE;
         }
         else return VoxelProjectionStatus::NO_VALID_DATA;
     }
 
-    double adaptive_ratio = getAdaptiveValidRatio(distance, tatal_stats.std_dev);
+    double adaptive_ratio = getAdaptiveValidRatio(distance, total_stats.std_dev);
     double final_valid_ratio = valid_ratio * adaptive_ratio;
 
-    if (tatal_stats.pixels_in_voxel_ratio < final_valid_ratio) {
-        if (tatal_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
+    if (total_stats.pixels_in_voxel_ratio < final_valid_ratio) {
+        if (total_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
             return VoxelProjectionStatus::OCCLUDED;
         }
-        else if (tatal_stats.pixels_after_ratio >= free_ratio_threshold_) {
+        else if (total_stats.pixels_after_ratio >= free_ratio_threshold_) {
             return VoxelProjectionStatus::FREE;
         }
         else return VoxelProjectionStatus::LESS_VALID_DATA;
     }
 
     // 基于比例的遮挡和空闲判断（性能优化的核心）
-    if (tatal_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
+    if (total_stats.pixels_before_ratio >= occlusion_ratio_threshold_) {
         return VoxelProjectionStatus::OCCLUDED;
     }
 
-    if (tatal_stats.pixels_after_ratio >= free_ratio_threshold_) {
+    if (total_stats.pixels_after_ratio >= free_ratio_threshold_) {
         return VoxelProjectionStatus::FREE;
     }
 
-    if (tatal_stats.pixels_in_voxel_ratio >= final_valid_ratio) {
+    if (total_stats.pixels_in_voxel_ratio >= final_valid_ratio) {
         // ROS_INFO_STREAM("voxel center" << voxel_center.transpose() 
         //              << " voxel dist min: " << voxel_dist_min 
         //              << " voxel dist max: " << voxel_dist_max
@@ -1994,6 +2065,9 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
     DEBUG_VERBOSE("- Free blocks: " + std::to_string(free_blocks_.size()));
     DEBUG_VERBOSE("- Occupied blocks: " + std::to_string(occ_blocks_.size()));
     DEBUG_VERBOSE("- Projection threads: " + std::to_string(num_projection_threads_));
+
+    // std_dev_max=0.0;
+    // std_dev_min=1000.0;
 
     Eigen::Matrix3d R_W_2_C = R_C_2_W.transpose();
     Eigen::Vector3d T_W_2_C = -R_W_2_C * T_C_2_W;
@@ -2538,6 +2612,8 @@ void PCSOGMMap::voxelPolarProjectionProcessWithRaycast(const cv::Mat &depth_imag
         }
     }
     DEBUG_VERBOSE("========== All OCCUPIED block threads completed ==========");
+
+    // DEBUG_INFO("Voxel projection stats - std_dev min: " + std::to_string(std_dev_min) + ", max: " + std::to_string(std_dev_max));
 
     // 清空处理过的块列表
     DEBUG_VERBOSE("Clearing processed block lists (free: " + std::to_string(free_blocks_.size()) + ", occ: " + std::to_string(occ_blocks_.size()) + ")");
@@ -3432,107 +3508,6 @@ void PCSOGMMap::buildDepthPyramid(const cv::Mat& depth_image) {
     }
 }
 
-
-// void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
-//     dst.create(dst_height, dst_width, CV_32FC1);
-    
-//     double scale_x = static_cast<double>(src.cols) / dst_width;
-//     double scale_y = static_cast<double>(src.rows) / dst_height;
-    
-//     for (int y = 0; y < dst_height; ++y) {
-//         uint16_t* dst_row = dst.ptr<uint16_t>(y);
-        
-//         for (int x = 0; x < dst_width; ++x) {
-//             // 计算源图像中对应的区域
-//             int src_x_start = static_cast<int>(x * scale_x);
-//             int src_x_end = static_cast<int>((x + 1) * scale_x);
-//             int src_y_start = static_cast<int>(y * scale_y);
-//             int src_y_end = static_cast<int>((y + 1) * scale_y);
-            
-//             // 确保边界安全
-//             src_x_end = std::min(src_x_end, src.cols);
-//             src_y_end = std::min(src_y_end, src.rows);
-            
-//             // 计算区域内有效深度值的均值
-//             double sum = 0.0;
-//             int count = 0;
-            
-//             for (int sy = src_y_start; sy < src_y_end; ++sy) {
-//                 // const uint16_t* src_row = src.ptr<uint16_t>(sy);
-//                 const float* src_row = src.ptr<float>(sy);
-//                 for (int sx = src_x_start; sx < src_x_end; ++sx) {
-//                     double depth = static_cast<double>(src_row[sx]);
-                    
-//                     if (depth > depth_mindist_ && depth < depth_maxdist_) {
-//                         // sum += depth_val;
-//                         sum += depth;
-//                         count++;
-//                     }
-//                 }
-//             }
-            
-//             if (count > 0) {
-//                 double avg_depth = sum / count;
-//                 dst.at<float>(y, x) = static_cast<float>(avg_depth);
-//             } else {
-//                 dst.at<float>(y, x) = -1.0f;  // 无效值标记
-//             }
-//         }
-//     }
-// }
-
-// void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
-//     dst.create(dst_height, dst_width, CV_16U);
-    
-//     double scale_x = static_cast<double>(src.cols) / dst_width;
-//     double scale_y = static_cast<double>(src.rows) / dst_height;
-    
-//     for (int y = 0; y < dst_height; ++y) {
-//         uint16_t* dst_row = dst.ptr<uint16_t>(y);
-        
-//         for (int x = 0; x < dst_width; ++x) {
-//             // 计算源图像中对应的区域
-//             int src_x_start = static_cast<int>(x * scale_x);
-//             int src_x_end = static_cast<int>((x + 1) * scale_x);
-//             int src_y_start = static_cast<int>(y * scale_y);
-//             int src_y_end = static_cast<int>((y + 1) * scale_y);
-            
-//             // 确保边界安全
-//             src_x_end = std::min(src_x_end, src.cols);
-//             src_y_end = std::min(src_y_end, src.rows);
-            
-//             // 使用最小池化：寻找区域内的最小有效深度值
-//             uint16_t min_depth_val = 0;
-//             bool found_valid = false;
-            
-//             for (int sy = src_y_start; sy < src_y_end; ++sy) {
-//                 const uint16_t* src_row = src.ptr<uint16_t>(sy);
-//                 for (int sx = src_x_start; sx < src_x_end; ++sx) {
-//                     uint16_t depth_val = src_row[sx];
-//                     double depth = static_cast<double>(depth_val) * inv_depth_scaling_factor_;
-                    
-//                     // 检查是否为有效深度值
-//                     if (depth > depth_mindist_ && depth < depth_maxdist_) {
-//                         std::cout << "Depth value" 
-//                                   << depth_val << std::endl;
-//                         if (!found_valid || depth_val < min_depth_val) {
-//                             min_depth_val = depth_val;
-//                             found_valid = true;
-//                         }
-//                     }
-//                 }
-//             }
-            
-//             // 如果区域内有有效深度值，使用最小值；否则设为0
-//             if (found_valid) {
-//                 dst_row[x] = min_depth_val;
-//             } else {
-//                 dst_row[x] = 0;
-//             }
-//         }
-//     }
-// }
-
 void PCSOGMMap::poolDepthImage(const cv::Mat& src, cv::Mat& dst, int dst_width, int dst_height) {
     DEBUG_ALL("poolDepthImage: " + std::to_string(src.cols) + "x" + std::to_string(src.rows) 
               + " -> " + std::to_string(dst_width) + "x" + std::to_string(dst_height));
@@ -3615,6 +3590,17 @@ void PCSOGMMap::processDepthImageOnce(const cv::Mat &depth_image) {
                + std::to_string(depth_image.cols) + "x" + std::to_string(depth_image.rows) 
                + ", type: " + std::to_string(depth_image.type()) 
                + ", channels: " + std::to_string(depth_image.channels()));
+
+    if (!enable_depth_preprocessing_) {
+        DEBUG_VERBOSE("Depth preprocessing disabled via configuration, skipping integral/pyramid generation");
+        depth_pyramid_.clear();
+        depth_integral_.release();
+        depth_squared_integral_.release();
+        depth_valid_count_.release();
+        integral_images_ready_ = false;
+        pyramid_ready_ = false;
+        return;
+    }
     
     // 获取深度图尺寸
     int cols = depth_image.cols;

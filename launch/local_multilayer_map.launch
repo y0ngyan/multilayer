@@ -11,11 +11,15 @@
         <!-- <remap from="/odom" to="/pose"/>
         <remap from="/depth" to="/camera/depth/image"/> -->
 
-        <remap from="/odom" to="/mavros/local_position/odom"/>
-        <remap from="/depth" to="/realsense_plugin/camera/depth/image_raw"/>
+        <!-- <remap from="/odom" to="/mavros/local_position/odom"/>
+        <remap from="/depth" to="/realsense_plugin/camera/depth/image_raw"/> -->
 
         <!-- <remap from="/odom" to="/tesse/odom"/>
         <remap from="/depth" to="/tesse/depth_cam/mono/image_raw"/> -->
+
+        <!-- 综合楼 -->
+        <remap from="/odom" to="/Odometry"/>
+        <remap from="/depth" to="/SU17CAM/depthF"/>
 
          <!-- <remap from="/odom" to="/odom"/>
         <remap from="/depth" to="/camera/depth/image_raw"/> -->

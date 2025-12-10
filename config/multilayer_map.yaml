@@ -7,22 +7,33 @@ OccMap:
   # map_z: 15 # (unit: m)
   # voxel_depth: 1
   # block_depth: 3
-  # resolution: 0.05 # (unit: m)
-  # map_x: 40 # (unit: m)
-  # map_y: 40 # (unit: m)
-  # map_z: 15 # (unit: m)
+
+  resolution: 0.05 # (unit: m)
+  map_x: 120 # (unit: m)
+  map_y: 120 # (unit: m)
+  map_z: 30 # (unit: m)
+  voxel_depth: 2
+  block_depth: 3
+  near_distance_threshold: 20.0
+  far_distance_threshold: 30.0
+
+  # resolution: 0.025 # (unit: m)
+  # map_x: 24 # (unit: m)
+  # map_y: 24 # (unit: m)
+  # map_z: 12 # (unit: m)
+  # voxel_depth: 2
+  # block_depth: 3
+  # near_distance_threshold: 6
+  # far_distance_threshold: 12
+
+  # resolution: 0.2 # (unit: m)
+  # map_x: 100 # (unit: m)
+  # map_y: 100 # (unit: m)
+  # map_z: 40 # (unit: m)
   # voxel_depth: 1
   # block_depth: 2
   # near_distance_threshold: 8
-  # far_distance_threshold: 10
-  resolution: 0.1 # (unit: m)
-  map_x: 80 # (unit: m)
-  map_y: 80 # (unit: m)
-  map_z: 40 # (unit: m)
-  voxel_depth: 2
-  block_depth: 3
-  near_distance_threshold: 10
-  far_distance_threshold: 20
+  # far_distance_threshold: 16
 
   min_valid_ratio_sub: 0.5
   min_valid_ratio_voxel: 0.2
@@ -50,7 +61,9 @@ OccMap:
   pyramid_area_threshold_level3: 4096  # 第3层投影面积阈值
 
   min_width_pixels: 32  # 最小宽度像素数
-  min_height_pixels: 32 # 最小高度像素数
+  min_height_pixels: 16 # 最小高度像素数
+  enable_subvoxel_std_monitor: true  # 是否启用子体素均方差监控
+  enable_depth_preprocessing: 1  # 1启用积分图/金字塔预处理，0则跳过
 
 SemanticKITTI:
   enable_auto_save: 0      # 是否启用自动保存
@@ -102,12 +115,12 @@ DepthCamera:
   # cy: 239.5
 
   # 仿真
-  height: 480
-  width: 640
-  fx: 554.3826904296875
-  fy: 554.3826904296875
-  cx: 320.0
-  cy: 240.0
+  # height: 480
+  # width: 640
+  # fx: 554.3826904296875
+  # fy: 554.3826904296875
+  # cx: 320.0
+  # cy: 240.0
 
   # avia
   # height: 386
@@ -125,9 +138,18 @@ DepthCamera:
   # cx: 360.0
   # cy: 240.0
 
+  # 综合楼
+  height: 400
+  width: 640
+  fx: 286.8840794699966
+  fy: 286.61443818615425
+  cx: 317.0465633968634
+  cy: 199.12153910283178
+
   k_depth_scaling_factor: 1000
   depth_maxdist: 40.0
-  depth_mindist: 0.1
+  # depth_maxdist: 50.0
+  depth_mindist: 0.05
   depth_filter_margin: 10
   skip_pixel: 1
 
