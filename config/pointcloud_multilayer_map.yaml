@@ -7,8 +7,8 @@ OccMap:
   map_z: 30 # (unit: m)
   voxel_depth: 2
   block_depth: 3
-  near_distance_threshold: 15.0
-  far_distance_threshold: 30.0
+  near_distance_threshold: 30.0
+  far_distance_threshold: 50.0
 
   # resolution: 0.1 # (unit: m)
   # map_x: 80 # (unit: m)
